@@ -82,7 +82,7 @@ roccat-nyth bind -p 1 fin-left macro --step "tap h" --step "tap i 50" --macro-na
 roccat-nyth copy 1 2-5                                  # clone profile 1 onto 2..5
 ```
 
-`-p` takes one profile (`3`), a list (`1,3`), a range (`2-5`) or `all`.
+`-p` takes one profile (`3`), a list (`1,3`), an ascending range (`2-5`) or `all`. An empty value or a reversed range is an error on either device. `bind` rejects duplicate buttons, including aliases for the same button.
 
 ### Config files
 
@@ -125,7 +125,7 @@ Shortcuts are `key:[ctrl+][shift+][alt+][win+]KEY`. Anything the tool doesn't re
 - **Host-only actions.** A few actions are marked in `actions` as needing the Roccat host daemon: open-application, timers, Windows folders and functions, open-driver. The mouse only sends an event to the host for these, so they do nothing here. Bind a `key:` shortcut instead and map it in your desktop environment.
 - **`top` is EasyShift by default.** Rebinding it removes your access to the `shift-*` layer, unless another button is bound to `easyshift`.
 - **Driver state.** `driver-state off` (the default) makes the mouse emit multimedia keys itself. `on` hands them to a host driver, which doesn't exist here, so leave it off.
-- **`side_panel`.** This is the "button set" metadata for the 3D-printed side layouts: a name, plus bitmasks of single and double buttons fitted. Normally you only change the name.
+- **`side_panel`.** This is the "button set" metadata for the 3D-printed side layouts: a name (up to 24 UTF-8 bytes), plus bitmasks of single and double buttons fitted. Normally you only change the name.
 - **Not implemented, deliberately:** firmware flashing, and tracking/distance control unit calibration. Use Swarm on Windows for those.
 
 ## Safety
@@ -140,7 +140,9 @@ Every Nyth command that writes (`apply`, `set`, `bind`, `copy`, `restore`) works
 
 If the mouse rejects a write or the read-back fails or differs, the command exits with status 1 and prints the `roccat nyth restore …` command for the backup it just made. A macro mismatch names the affected button. `--no-backup` and `--no-verify` skip steps 3 and 5.
 
-Config files, backups and command-line values are validated before settings are written.
+Config files, backups and command-line values are validated before settings are written. Nyth checks include report headers, profile and macro targets, the settings checksum, CPI levels, and macro lengths and actions. On read-back, the two macro reports must also be in the right order.
+
+Automatically named backups never replace an earlier backup, even in the same second. An explicit `backup -o FILE` still replaces `FILE`. If you chose a node with `-d`, the recovery command includes it; after reconnecting, check `roccat-nyth list` in case the node number changed.
 
 For both devices, `roccat` checks the opened hidraw node in Linux sysfs before sending any feature reports. Its USB vendor, product and configuration interface (0) must match, even with `-d`. If the node can't be verified, use `roccat nyth list` or `roccat arvo list` to check which interfaces are visible. An incomplete feature read or write stops the operation and reports the expected and actual byte counts.
 
@@ -169,6 +171,10 @@ The Arvo keeps much less on the device than the Nyth:
 
 The keyboard can't report its button tables back. `roccat-arvo` therefore records what it writes in `~/.local/state/roccat-arvo/profiles.json`, keeping the previous version as `.bak`. Buttons it has never written show as `unknown`.
 
+**Multiple keyboards.** The first Arvo keeps `profiles.json`; additional ones use `profiles-ID.json` in the same directory. The ID uses the USB port and the serial number when available, not the `hidraw` number. An older, unassigned state file is associated with the first keyboard you update or activate. If you have more than one, select the right one with `roccat-arvo -d /dev/hidrawN …` before that first change. Without a connected keyboard, `show` and `dump` use the primary file.
+
+Moving to another USB port or computer can select a different state file. Use `dump` before moving and `apply FILE --force` afterwards to transfer settings. Two serial-less keyboards swapped on the same port cannot be distinguished.
+
 If a write fails partway through a profile, the error identifies the failed operation and lists the reports that succeeded. The state file keeps those successful changes. Failed and unattempted bindings retain their last recorded values. Reconnect the keyboard and repeat the command to finish the changes.
 
 ```sh
@@ -183,7 +189,9 @@ roccat-arvo dump -o arvo.toml && roccat-arvo apply arvo.toml -n
 roccat-arvo sync                                   # rewrite the keyboard from the state file
 ```
 
-Game mode and the key mask are single settings on the keyboard. Like roccat-tools, `roccat-arvo` stores them per profile and sends them when a profile is activated. Changing them on an inactive profile only updates the state file.
+Game mode and the key mask are single settings on the keyboard. Like roccat-tools, `roccat-arvo` stores them per profile and sends them when a profile is activated. Changing them on an inactive profile only updates the state file. Changing just the mask on the active profile leaves game mode alone, and vice versa.
+
+`apply --force` resends only the buttons and settings in the TOML file, even if unchanged. `sync` rewrites all recorded buttons for the selected profiles and, if selected, the active profile's mode and mask. It refuses to send defaults when the keyboard has no saved state.
 
 `game-mode on|off` flips the setting immediately without saving it. After a replug, `roccat-arvo profile --reapply` re-sends the active profile's settings; a login hook is a good place for it.
 

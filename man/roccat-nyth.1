@@ -113,11 +113,11 @@ The colour of one zone: a custom colour, or entry
 of the mouse's palette.
 .TP
 .BI \-\-name " NAME"
-The side panel name, up to 23 bytes.
+The side panel name, up to 24 UTF\-8 bytes.
 .RE
 .TP
 \fBbind \-p\fR \fILIST BUTTON ACTION\fR [\fIBUTTON ACTION\fR...]
-Bind buttons.
+Bind buttons. Each button may appear only once, even under different names.
 See
 .B BUTTONS
 and
@@ -230,9 +230,14 @@ The profile is read back and compared with what was written.
 If the mouse rejects a write or the read\-back fails or differs, the command
 exits with status 1 and prints the
 .B restore
-command for the backup from step 3.
-Input is validated before anything is sent, so a bad file or option writes
-nothing.
+command for the backup from step 3, including an explicit
+.B \-d
+node if supplied. Check the node number again after reconnecting.
+.PP
+Input is validated before any settings are written. Report IDs, lengths,
+profile and button indices, settings checksums and macro part numbers are
+checked on reads. Restore checks all saved reports, including CPI and macro
+limits, before writing any profile.
 .SH BUTTONS
 .BR left ,
 .BR right ,
@@ -326,8 +331,9 @@ Macros run on the mouse.
 .SH FILES
 .TP
 .I ~/.local/state/roccat\-nyth/backups/
-Backups, one JSON file per change.
-They are not removed automatically.
+Backups, one JSON file per change. A numeric suffix distinguishes backups
+made in the same second. Automatically named backups are not overwritten or
+removed automatically. An explicit output file is replaced on success.
 .SH EXAMPLES
 Back up, then look at profile 1:
 .PP

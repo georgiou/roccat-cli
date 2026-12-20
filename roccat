@@ -16,17 +16,21 @@ Python 3.11+ standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import dataclasses
 import datetime
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -75,6 +79,16 @@ def checked(fn, where: str, *args):
         raise RoccatError(f"{where}malformed value ({e})")
 
 
+def unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    # json.load normally discards all but the last occurrence, before validation.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key '{key}'")
+        obj[key] = value
+    return obj
+
+
 def saved_profiles(data: dict) -> dict[int, dict]:
     """Validate the profile map shared by TOML, Nyth backups and Arvo state files."""
     version = data.get("format", 1)
@@ -87,12 +101,29 @@ def saved_profiles(data: dict) -> dict[int, dict]:
     return {numbers[n]: table(p, f"profile {n}") for n, p in profiles.items()}
 
 
-def write_json(path: str, data: dict) -> None:
-    """Write via a temporary file, so an interrupted write never leaves a truncated file."""
-    with open(path + ".tmp", "w") as f:
-        json.dump(data, f, indent=1)
-        f.write("\n")
-    os.replace(path + ".tmp", path)
+def write_json(path: str, data: dict, *, unique: bool = False) -> str:
+    """Publish complete JSON atomically. Never replace an automatically named backup."""
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp, indent=1)
+            tmp.write("\n")
+        if not unique:
+            os.replace(tmp.name, path)
+            return path
+        # link() publishes only if the destination is free, even with concurrent writers.
+        stem, ext = os.path.splitext(path)
+        suffix = 0
+        while True:
+            try:
+                os.link(tmp.name, path)
+                return path
+            except FileExistsError:
+                suffix += 1
+                path = f"{stem}-{suffix}{ext}"
+    finally:
+        with contextlib.suppress(FileNotFoundError):  # already moved by replace()
+            os.unlink(tmp.name)
 
 
 # ==========================================================================
@@ -247,7 +278,21 @@ class Hidraw:
             return None
         if os.path.basename(subsystem) != "hidraw":
             return None
+        self.node = node
         return _usb_identity(node)
+
+    @property
+    def usb_identifier(self) -> str:
+        # hidraw numbers can change on replug. Use the USB device above the HID
+        # interface instead. Include the port even if firmware repeats a serial.
+        hid = os.path.realpath(os.path.join(self.node, "device"), strict=True)
+        usb = os.path.dirname(os.path.dirname(hid))
+        try:
+            with open(os.path.join(usb, "serial"), "rb") as f:
+                serial = f.read().strip().hex()
+        except FileNotFoundError:
+            serial = ""
+        return f"usb:{usb}:{serial}"
 
     def _feature(self, nr: int, buf: bytearray) -> None:
         # A mutable buffer keeps its original size even when the kernel transfers fewer bytes.
@@ -283,6 +328,8 @@ class Device:
             raise RoccatError(f"reading report 0x{rid:02x} failed: {e.strerror or e}")
         if self.trace:
             print(f"IN  {data.hex(' ')}", file=sys.stderr)
+        need(len(data) == size and data[0] == rid,
+             f"unexpected reply to report 0x{rid:02x}; is this the {self.NAME}'s configuration interface?")
         return data
 
     def set(self, data: bytes) -> None:
@@ -394,20 +441,32 @@ def parse_profiles(s: str | None, default=None) -> list[int]:
         return list(PROFILES)
     out = []
     for part in s.split(","):
-        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        m = re.fullmatch(r"0*([0-9])(?:-0*([0-9]))?", part.strip())
         need(m, f"bad profile list '{s}' (use e.g. 3, 1,3, 2-5 or all)")
-        for n in range(int(m[1]), int(m[2] or m[1]) + 1):
-            need(n in PROFILES, f"profile {n} out of range 1-5")
+        first, last = int(m[1]), int(m[2] or m[1])
+        need(first in PROFILES and last in PROFILES, f"profile '{part}' out of range 1-5")
+        need(first <= last, f"descending profile range '{part}' (use {last}-{first})")
+        for n in range(first, last + 1):
             if n not in out:
                 out.append(n)
     return out
 
 
 def from_file(args, profiles: dict[int, dict]) -> list[int]:
-    only = parse_profiles(args.profile) if args.profile else None
-    targets = [n for n in sorted(profiles) if only is None or n in only]
+    only = parse_profiles(args.profile)
+    targets = [n for n in sorted(profiles) if n in only]
     need(targets, "nothing to apply for the selected profiles")
     return targets
+
+
+def cli_bindings(pairs: list[str], canonical) -> dict[str, str]:
+    need(len(pairs) % 2 == 0, "bindings come in pairs: BUTTON ACTION [BUTTON ACTION ...]")
+    bindings = {}
+    for button, action in zip(pairs[::2], pairs[1::2]):
+        name = canonical(button)
+        need(name not in bindings, f"duplicate binding for button {name}")
+        bindings[name] = action
+    return bindings
 
 
 def _flatten(d, prefix=""):
@@ -528,6 +587,31 @@ def checksum_settings(raw: bytes) -> bytes:
     return bytes(b)
 
 
+def check_nyth_section(raw: bytes, n: int, rid: int, size: int) -> None:
+    """Check the original report, before put() can replace the header and checksum."""
+    need(len(raw) == size and raw[:2] == bytes([rid, size]), f"invalid report 0x{rid:02x} header or size")
+    need(raw[2] == n - 1, f"report 0x{rid:02x}: expected profile {n}, got {raw[2] + 1}")
+    if rid != R_SETTINGS:
+        return
+    need(raw == checksum_settings(raw), f"profile {n}: invalid settings checksum")
+    need(raw[3] in (0, 1) and 1 <= raw[4] <= 11 and 1 <= raw[5] <= 11, "invalid sensitivity")
+    need(0 < raw[6] <= 0x1F, "invalid enabled CPI levels")
+    for i in range(5):
+        level = int.from_bytes(raw[7 + 2 * i:9 + 2 * i], "little")
+        need(200 <= level <= 12000 and level % 10 == 0, f"invalid CPI level {i + 1}: {level}")
+    need(raw[17] < 5 and raw[6] & (1 << raw[17]), "invalid or disabled active CPI level")
+    need(raw[18] in POLLING, "invalid polling rate")
+    need((raw[19] & LIGHTS_ON) in (0, LIGHTS_ON), "invalid lighting enable mask")
+    need(raw[22] in (1, 2, 3), "invalid lighting speed")
+
+
+def check_macro_header(raw: bytes, n: int, button: int) -> None:
+    need(len(raw) == MACRO_SIZE and raw[:2] == bytes([n - 1, button]),
+         f"invalid macro size or target for profile {n}, {BUTTON_NAMES[button]}")
+    need(int.from_bytes(raw[75:77], "little") <= MACRO_KEYSTROKES,
+         f"macro {BUTTON_NAMES[button]} exceeds {MACRO_KEYSTROKES} keystrokes")
+
+
 class Nyth(Device):
     NAME, CMD = "Nyth", "nyth"
     PRODUCTS = {0x2E7C: "Nyth Black", 0x2E7D: "Nyth White"}
@@ -558,8 +642,7 @@ class Nyth(Device):
     def read(self, n: int, request: int, rid: int, size: int) -> bytes:
         self.select(n, request)
         raw = self.get(rid, size)
-        need(raw[0] == rid and raw[1] == size,
-             f"unexpected reply to report 0x{rid:02x}; is this the Nyth's configuration interface?")
+        check_nyth_section(raw, n, rid, size)
         return raw
 
     def put(self, n: int, rid: int, raw: bytes) -> None:
@@ -569,10 +652,14 @@ class Nyth(Device):
 
     def read_macro(self, n: int, button: int) -> bytes:
         parts = []
-        for index in (0x10, 0x20):
-            self.select(n, button, index)
-            parts.append(self.get(R_MACRO, SZ_MACRO_REPORT)[2:])
-        return parts[0] + parts[1][:MACRO_PART2]
+        for part in (1, 2):
+            self.select(n, button, part << 4)
+            report = self.get(R_MACRO, SZ_MACRO_REPORT)
+            need(report[1] == part, f"macro {BUTTON_NAMES[button]}: expected part {part}, got {report[1]}")
+            parts.append(report[2:])
+        raw = parts[0] + parts[1][:MACRO_PART2]
+        check_macro_header(raw, n, button)
+        return raw
 
     def write_macro(self, n: int, button: int, raw: bytes) -> None:
         m = bytes([n - 1, button]) + raw[2:]
@@ -580,13 +667,21 @@ class Nyth(Device):
         self.write(bytes([R_MACRO, 2]) + m[MACRO_PART1:].ljust(SZ_MACRO_REPORT - 2, b"\0"))
 
     def firmware(self) -> int:
-        return self.get(R_INFO, 6)[2]
+        raw = self.get(R_INFO, 6)
+        need(raw[1] == 6, "invalid Nyth info report size")
+        return raw[2]
+
+    def profile_report(self) -> bytes:
+        raw = self.get(R_PROFILE, 4)
+        need(raw[1] == 4 and raw[3] in PROFILES and raw[2] < raw[3], "invalid Nyth profile report")
+        return raw
 
     def active_profile(self) -> int:
-        return self.get(R_PROFILE, 4)[2] + 1
+        return self.profile_report()[2] + 1
 
     def activate(self, n: int) -> None:
-        count = self.get(R_PROFILE, 4)[3]
+        count = self.profile_report()[3]
+        need(n <= count, f"profile {n} exceeds the device's profile count ({count})")
         self.write(bytes([R_PROFILE, 4, n - 1, count]))
 
     def reset(self) -> None:
@@ -640,17 +735,28 @@ class NythProfile:
                 "button_set": self.button_set.hex(),
                 "macros": {BUTTON_NAMES[i]: m.hex() for i, m in sorted(self.macros.items())}}
 
+    def check_macros(self) -> None:
+        # A failed write can leave an empty slot. Allow reading it for verification,
+        # but never back it up as a usable macro or send it to the mouse.
+        for i in self.macro_buttons():
+            name = BUTTON_NAMES[i]
+            need(i in self.macros, f"missing macro data for {name}")
+            raw = self.macros[i]
+            count = int.from_bytes(raw[75:77], "little")
+            need(raw[2] and 1 <= count <= MACRO_KEYSTROKES, f"macro {name}: invalid loop or keystroke count")
+            need(all(a in (1, 2) for a in raw[78:77 + 4 * count:4]), f"macro {name}: invalid keystroke action")
+
     @classmethod
-    def from_json(cls, d: dict) -> "NythProfile":
+    def from_json(cls, d: dict, n: int) -> "NythProfile":
+        macros = nyth_bindings(table(d.get("macros", {}), "macros"), "macros")
         p = cls(*(bytes.fromhex(d[k]) for k in ("settings", "buttons", "button_set")),
-                {button_index(k): bytes.fromhex(v) for k, v in d.get("macros", {}).items()})
-        need((len(p.settings), len(p.buttons), len(p.button_set)) == (SZ_SETTINGS, SZ_BUTTONS, SZ_BUTTON_SET)
-             and all(len(m) == MACRO_SIZE for m in p.macros.values()), "backup has wrong report sizes")
-        bound = p.macro_buttons()
-        for i in bound:
-            need(i in p.macros, f"missing macro data for {BUTTON_NAMES[i]}")
-        for i in p.macros:
-            need(i in bound, f"{BUTTON_NAMES[i]} has macro data but is not bound to a macro")
+                {i: bytes.fromhex(v) for i, v in macros.items()})
+        for attr, rid, size, *_ in SECTIONS:
+            check_nyth_section(getattr(p, attr), n, rid, size)
+        for i, raw in p.macros.items():
+            need(p.button(i)[0] == TYPE_MACRO, f"{BUTTON_NAMES[i]} has macro data but is not bound to a macro")
+            check_macro_header(raw, n, i)
+        p.check_macros()
         return p
 
     # --- decoding -------------------------------------------------------
@@ -689,7 +795,8 @@ class NythProfile:
         sp = config_table(cfg.get("side_panel", {}), "side_panel", "name", "singles", "doubles")
         b = bytearray(new.button_set)
         if "name" in sp:
-            put_cstr(b, 3, 24, sp["name"], "side_panel.name")
+            # NythButtonSet.name may fill all 24 bytes without a terminator.
+            put_cstr(b, 3, 24, sp["name"], "side_panel.name", terminate=False)
         for key, off, size in (("singles", 27, 2), ("doubles", 29, 1)):
             if key in sp:
                 need(type(sp[key]) is int and 0 <= sp[key] < 1 << 8 * size,
@@ -716,11 +823,12 @@ def cstr(b: bytes) -> str:
     return b.split(b"\0", 1)[0].decode("utf-8", "replace")
 
 
-def put_cstr(buf: bytearray, offset: int, length: int, s: str, what: str) -> None:
+def put_cstr(buf: bytearray, offset: int, length: int, s: str, what: str, *, terminate: bool = True) -> None:
     need(isinstance(s, str), f"{what} must be a string")
     need("\0" not in s, f"{what} cannot contain a NUL character")
     data = s.encode("utf-8")
-    need(len(data) < length, f"{what} '{s}' is too long (max {length - 1} bytes)")
+    limit = length - 1 if terminate else length
+    need(len(data) <= limit, f"{what} '{s}' is too long (max {limit} bytes)")
     buf[offset:offset + length] = data.ljust(length, b"\0")
 
 
@@ -910,14 +1018,25 @@ def nyth_plan(args, dev: Nyth, desired, targets: list[int]) -> int:
     for n in targets:
         cur = NythProfile.read(dev, n)
         new = desired(n, cur)
+        # Raw restore/copy bypass encode_settings. Like TOML, they may preserve
+        # unfamiliar firmware effects but must not introduce new unknown codes.
+        for offset, effects in ((20, COLOR_EFFECTS), (21, LIGHT_EFFECTS)):
+            code = new.settings[offset]
+            need(code in effects or code == cur.settings[offset], f"profile {n}: unknown lighting effect {code}")
+        new.check_macros()
         plan[n] = (cur, new, diff_dicts(cur.decode(), new.decode()))
     if not preview({n: c for n, (_, _, c) in plan.items() if c}, args.dry_run):
         return 0
-    backup = None
+    hint = ""
     if not args.no_backup:
-        backup = nyth_backup({n: cur for n, (cur, _, c) in plan.items() if c})
+        try:
+            backup = nyth_backup({n: cur for n, (cur, _, c) in plan.items() if c})
+        except RoccatError as e:
+            raise RoccatError(f"cannot back up current settings: {e}; to recover from a trusted backup, "
+                              "use restore with --no-backup") from e
         print(f"Backup: {backup}")
-    hint = f"; restore with: roccat nyth restore {backup}" if backup else ""
+        device = ["-d", args.device] if args.device is not None else []
+        hint = "; restore with: " + shlex.join(["roccat", "nyth", *device, "restore", backup])
     for n, (cur, new, changes) in plan.items():
         if not changes:
             continue
@@ -942,12 +1061,15 @@ def nyth_plan(args, dev: Nyth, desired, targets: list[int]) -> int:
 
 def nyth_backup(profiles: dict[int, NythProfile], firmware: int | None = None,
                 path: str | None = None) -> str:
-    if path is None:
+    for profile in profiles.values():
+        profile.check_macros()
+    automatic = path is None
+    if automatic:
         os.makedirs(d := os.path.join(state_dir("nyth"), "backups"), exist_ok=True)
         path = os.path.join(d, datetime.datetime.now().strftime("nyth-%Y%m%d-%H%M%S.json"))
-    write_json(path, {"tool": "roccat-nyth", "format": 1, "created": now(), "firmware": firmware,
-                      "profiles": {str(n): p.to_json() for n, p in sorted(profiles.items())}})
-    return path
+    data = {"tool": "roccat-nyth", "format": 1, "created": now(), "firmware": firmware,
+            "profiles": {str(n): p.to_json() for n, p in sorted(profiles.items())}}
+    return write_json(path, data, unique=automatic)
 
 
 def nyth_info(args) -> int:
@@ -1019,10 +1141,16 @@ def nyth_set(args) -> int:
     if args.lights:
         lights["enabled"] = args.lights == "on"
     for zone in LIGHTS:
-        v = getattr(args, zone) or args.color
-        if v:
-            palette = v.lower().startswith("palette:")
-            lights[zone] = {"palette": ints(v[8:], f"--{zone} palette:N")[0]} if palette else {"rgb": v}
+        v = getattr(args, zone)
+        if v is None:
+            v = args.color
+        if v is not None:
+            if v.lower().startswith("palette:"):
+                indices = ints(v[8:], f"--{zone} palette:N")
+                need(len(indices) == 1, f"--{zone} takes one palette index")
+                lights[zone] = {"palette": indices[0]}
+            else:
+                lights[zone] = {"rgb": v}
     if lights:
         cfg["lights"] = lights
     if args.name is not None:
@@ -1033,10 +1161,8 @@ def nyth_set(args) -> int:
 
 
 def nyth_bind(args) -> int:
-    need(len(args.bindings) % 2 == 0, "bindings come in pairs: BUTTON ACTION [BUTTON ACTION ...]")
-    cfg: dict = {"buttons": dict(zip(args.bindings[::2], args.bindings[1::2]))}
-    for b, a in cfg["buttons"].items():
-        button_index(b)
+    cfg: dict = {"buttons": cli_bindings(args.bindings, lambda b: BUTTON_NAMES[button_index(b)])}
+    for a in cfg["buttons"].values():
         nyth_parse_action(a)
     if args.step:
         macro = [b for b, a in cfg["buttons"].items() if a.lower() == "macro"]
@@ -1048,9 +1174,9 @@ def nyth_bind(args) -> int:
 
 
 def nyth_copy(args) -> int:
+    targets = [n for n in parse_profiles(args.dst) if n != args.src]
     dev = Nyth.open(args)
     src = NythProfile.read(dev, args.src)
-    targets = [n for n in parse_profiles(args.dst) if n != args.src]
     return nyth_plan(args, dev, lambda n, cur: copy.deepcopy(src), targets)
 
 
@@ -1064,13 +1190,13 @@ def nyth_backup_cmd(args) -> int:
 def nyth_restore(args) -> int:
     try:
         with open(args.file) as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
+            data = json.load(f, object_pairs_hook=unique_json_object)
+    except (OSError, ValueError, RecursionError) as e:
         raise RoccatError(f"{args.file}: {e}")
     need(isinstance(data, dict) and data.get("tool") == "roccat-nyth", f"{args.file}: not a roccat-nyth backup")
     where = f"{args.file}: not a valid roccat-nyth backup: "
     profiles = checked(saved_profiles, where, data)
-    saved = {n: checked(NythProfile.from_json, f"{where}profile {n}: ", p) for n, p in profiles.items()}
+    saved = {n: checked(NythProfile.from_json, f"{where}profile {n}: ", p, n) for n, p in profiles.items()}
     targets = from_file(args, saved)
     return nyth_plan(args, Nyth.open(args), lambda n, cur: saved[n], targets)
 
@@ -1147,17 +1273,30 @@ class Arvo(Device):
     OTHER_INTERFACE = "events"
     key_ok = staticmethod(lambda code: HID_TO_ARVO[code] != 0)
 
+    def state_key(self, device: str | None) -> str | None:
+        identifier = getattr(self.t, "usb_identifier", None)
+        if not identifier and device is not None:
+            identifier = os.path.realpath(device)
+        # Keep arbitrary paths and USB serials out of file names.
+        return hashlib.sha256(os.fsencode(identifier)).hexdigest()[:24] if identifier else None
+
     def firmware(self) -> int:
         return self.get(A_INFO, 8)[4]
 
     def active_profile(self) -> int:
-        return self.get(A_PROFILE, 2)[1]
+        n = self.get(A_PROFILE, 2)[1]
+        need(n in PROFILES, f"invalid Arvo active profile {n} (expected 1-5)")
+        return n
 
     def game_mode(self) -> bool:
-        return self.get(A_MODE_KEY, 2)[1] == 1
+        mode = self.get(A_MODE_KEY, 2)[1]
+        need(mode in (0, 1), f"invalid Arvo game mode {mode}")
+        return bool(mode)
 
     def key_mask(self) -> int:
-        return self.get(A_KEY_MASK, 2)[1]
+        mask = self.get(A_KEY_MASK, 2)[1]
+        need(mask < 1 << len(MASK_KEYS), f"invalid Arvo key mask 0x{mask:02x}")
+        return mask
 
     def write_game_mode(self, enabled: bool) -> None:
         self.set(bytes([A_MODE_KEY, int(enabled)]))
@@ -1267,40 +1406,102 @@ def arvo_state_path() -> str:
     return os.path.join(state_dir("arvo"), "profiles.json")
 
 
-def load_state() -> dict[int, dict]:
-    """Profile number -> {name, game_mode, disabled_keys, buttons {1-5: action}}."""
-    path = arvo_state_path()
+class ArvoState(dict[int, dict]):
+    """Profiles and the backing file chosen for the locked keyboard."""
+    def __init__(self, path: str, key: str | None, claim: bool = False):
+        super().__init__()
+        self.path, self.key, self.claim = path, key, claim
+
+
+def read_arvo_file(path: str) -> dict | None:
     try:
         with open(path) as f:
-            data = json.load(f)
+            data = json.load(f, object_pairs_hook=unique_json_object)
     except FileNotFoundError:
-        return {n: copy.deepcopy(DEFAULT_ARVO) for n in PROFILES}
-    except (OSError, ValueError) as e:
+        return None
+    except (OSError, ValueError, RecursionError) as e:
         raise RoccatError(f"{path}: {e}")
-    where = f"{path}: not a valid state file ({path}.bak holds the previous version): "
     need(isinstance(data, dict) and data.get("tool", "roccat-arvo") == "roccat-arvo",
-         f"{where}expected roccat-arvo state")
-    profiles = checked(saved_profiles, where, data)
-    # Validate every saved action and key mask before sync or activation can send a report.
-    return {n: checked(arvo_merge, f"{where}profile {n}: ", DEFAULT_ARVO, profiles.get(n, {}))
-            for n in PROFILES}
+         f"{path}: expected roccat-arvo state")
+    if "device" in data:
+        need(isinstance(data["device"], str) and re.fullmatch(r"[0-9a-f]{24}", data["device"]),
+             f"{path}: invalid keyboard identifier")
+    return data
 
 
-def save_state(state: dict[int, dict]) -> None:
+def load_state(key: str | None = None, *, required: bool = False) -> ArvoState:
+    # Keep the original location for the first keyboard and for offline reads.
+    # Look up an existing secondary file first, even if the primary was removed.
     path = arvo_state_path()
+    if key is not None:
+        secondary = os.path.join(state_dir("arvo"), f"profiles-{key}.json")
+        data = read_arvo_file(secondary)
+        if data is not None:
+            need(data.get("device") == key, f"{secondary}: incorrect keyboard identifier")
+            path = secondary
+        else:
+            data = read_arvo_file(path)
+            if data is not None and data.get("device", key) != key:
+                path, data = secondary, None
+    else:
+        data = read_arvo_file(path)
+    where = f"{path}: not a valid state file ({path}.bak holds the previous version): "
+    if data is None:
+        need(not required, f"{path}: no saved profiles for this keyboard")
+        profiles = {}
+    else:
+        profiles = checked(saved_profiles, where, data)
+    state = ArvoState(path, key, claim=key is not None and data is not None and "device" not in data)
+    for n in PROFILES:
+        patch = checked(arvo_patch, f"{where}profile {n}: ", profiles.get(n, {}))
+        state[n] = arvo_merge(DEFAULT_ARVO, patch)
+    return state
+
+
+def save_state(state: ArvoState) -> None:
+    path = state.path
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         shutil.copy2(path, path + ".bak")
     write_json(path, {"tool": "roccat-arvo", "format": 1, "updated": now(),
+                      **({"device": state.key} if state.key else {}),
                       "profiles": {str(n): {**p, "buttons": {str(b): a for b, a in sorted(p["buttons"].items())}}
                                    for n, p in state.items()}})
+    state.claim = False
 
 
-def arvo_merge(prof: dict, cfg: dict, where: str = "") -> dict:
-    new = copy.deepcopy(prof)
+@contextlib.contextmanager
+def arvo_session(args):
+    # Take the device lock before reading state. The directory lock also serializes
+    # two different keyboards competing to claim the original profiles.json.
+    dev = Arvo.open(args)
+    dry_run = getattr(args, "dry_run", False)
+    fd = None
+    try:
+        if not dry_run:
+            directory = state_dir("arvo")
+            os.makedirs(directory, exist_ok=True)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RoccatError("Arvo state is in use by another roccat process")
+        state = load_state(dev.state_key(args.device), required=args.cmd == "sync")
+        yield dev, state, dev.active_profile()
+        if state.claim and not dry_run:
+            save_state(state)  # associate legacy state even after a successful no-op or sync
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def arvo_patch(cfg: dict, where: str = "") -> dict:
+    """Validate and normalize only the fields the user supplied."""
+    new = {}
     for k, v in cfg.items():
         need(k in ("name", "game_mode", "disabled_keys", "buttons"), f"{where}unknown key '{k}'")
         if k == "buttons":
+            new[k] = {}
             for b, action in table(v, f"{where}buttons").items():
                 need(str(b) in ("1", "2", "3", "4", "5"), f"{where}button '{b}' must be 1-5")
                 try:
@@ -1320,32 +1521,48 @@ def arvo_merge(prof: dict, cfg: dict, where: str = "") -> dict:
     return new
 
 
-def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict], targets: list[int],
+def arvo_merge(old: dict, patch: dict) -> dict:
+    return {**old, **patch, "buttons": {**old["buttons"], **patch.get("buttons", {})}}
+
+
+def arvo_plan(args, dev: Arvo, state: ArvoState, active: int, patches: dict[int, dict],
               force: bool = False) -> int:
-    changes = {n: diff_dicts(state[n], new_state[n]) or ["(unchanged; rewriting)"] for n in targets
-               if force or state[n] != new_state[n]}
+    plan, changes = {}, {}
+    for n, patch in patches.items():
+        old = state[n]
+        new = arvo_merge(old, patch)
+        buttons = {b: a for b, a in patch.get("buttons", {}).items() if force or old["buttons"].get(b) != a}
+        settings = [k for k in ("game_mode", "disabled_keys")
+                    if k in patch and (old[k] != new[k] or (force and n == active))]
+        lines = diff_dicts(old, new)
+        # Forced reports are still limited to fields present in the patch.
+        lines.extend(f"buttons.{b}: unchanged; rewriting" for b in sorted(buttons)
+                     if old["buttons"].get(b) == buttons[b])
+        lines.extend(f"{k}: unchanged; rewriting" for k in settings if old[k] == new[k])
+        if lines:
+            plan[n] = new, buttons, settings
+            changes[n] = lines
     if not preview(changes, args.dry_run):
         return 0
-    active = dev.active_profile()
-    for n in changes:
-        old, new = state[n], new_state[n]
-        mode_changed = force or any(old[k] != new[k] for k in ("game_mode", "disabled_keys"))
+    for n, (new, buttons, settings) in plan.items():
+        old = state[n]
         applied = copy.deepcopy(old)
         written, problems = [], []
+        interrupted = False
         try:
-            for b, action in sorted(new["buttons"].items()):
-                if force or old["buttons"].get(b) != action:
-                    what = f"button {b}"
-                    dev.write_button(n, b, arvo_parse_action(action))
-                    applied["buttons"][b] = action
-                    written.append(what)
+            for b, action in sorted(buttons.items()):
+                what = f"button {b}"
+                dev.write_button(n, b, arvo_parse_action(action))
+                applied["buttons"][b] = action
+                written.append(what)
             if written:
                 dev.sleep(0.5)  # roccat-tools waits 500 ms after button tables
-            if mode_changed and n == active:
+            if n == active and "game_mode" in settings:
                 what = "game mode"
                 dev.write_game_mode(new["game_mode"])
                 applied["game_mode"] = new["game_mode"]
                 written.append(what)
+            if n == active and "disabled_keys" in settings:
                 what = "key mask"
                 dev.write_key_mask(new["disabled_keys"])
                 applied["disabled_keys"] = new["disabled_keys"]
@@ -1353,6 +1570,8 @@ def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict
             applied = new  # Commit local-only changes once all reports have succeeded.
         except RoccatError as e:
             problems.append(f"{what}: {e}")
+        except KeyboardInterrupt:
+            interrupted = True
         finally:
             # Keep completed reports even on disconnect or Ctrl-C, without rotating .bak per button.
             if applied != old:
@@ -1360,21 +1579,28 @@ def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict
                 try:
                     save_state(state)
                 except OSError as e:
-                    problems.append(f"could not update {arvo_state_path()}: {e}")
+                    problems.append(f"could not update {state.path}: {e}")
         if problems:
             done = f"; wrote {', '.join(written)} before the failure" if written else ""
-            raise RoccatError(f"profile {n}: {'; '.join(problems)}{done}")
-        note = " (game mode applies when activated)" if mode_changed and n != active else ""
+            message = f"profile {n}: {'; '.join(problems)}{done}"
+            if not interrupted:
+                raise RoccatError(message)
+            print(f"roccat arvo: interrupted; {message}", file=sys.stderr)
+        if interrupted:
+            raise KeyboardInterrupt
+        note = " (game mode applies when activated)" if settings and n != active else ""
         print(f"Profile {n}: wrote {', '.join(written) or 'nothing on the keyboard'}{note}")
     return 0
 
 
 def arvo_change(args, cfg: dict) -> int:
     """Apply the same bind or set options to each selected profile."""
-    state, dev = load_state(), Arvo.open(args)
-    targets = parse_profiles(args.profile, default=[dev.active_profile()])
-    new = {n: arvo_merge(state[n], cfg, f"profile {n}: ") for n in targets}
-    return arvo_plan(args, dev, state, new, targets)
+    patch = arvo_patch(cfg)
+    targets = parse_profiles(args.profile) if args.profile is not None else None
+    with arvo_session(args) as (dev, state, active):
+        if targets is None:
+            targets = [active]
+        return arvo_plan(args, dev, state, active, {n: patch for n in targets})
 
 
 # --- Arvo commands ---------------------------------------------------------
@@ -1388,26 +1614,28 @@ def arvo_info(args) -> int:
 
 
 def arvo_profile(args) -> int:
-    dev = Arvo.open(args)
     if args.number is None and not args.reapply:
-        print(dev.active_profile())
+        print(Arvo.open(args).active_profile())
         return 0
-    n = args.number or dev.active_profile()
-    prof = load_state()[n]
-    dev.activate(n, prof)
+    with arvo_session(args) as (dev, state, active):
+        n = args.number or active
+        prof = state[n]
+        dev.activate(n, prof)
     print(f"Activated profile {n} ({prof['name']}): game mode {'on' if prof['game_mode'] else 'off'}")
     return 0
 
 
 def arvo_show(args) -> int:
-    state, active = load_state(), None
+    active = None
     try:
         dev = Arvo.open(args)
     except RoccatError as e:
         if args.device is not None:
             raise
         print(f"(keyboard not readable: {e})\n")
+        state = load_state()
     else:
+        state = load_state(dev.state_key(args.device))
         active, hw = dev.active_profile(), (dev.game_mode(), keys_from_mask(dev.key_mask()))
     for n in parse_profiles(args.profile):
         p = state[n]
@@ -1425,7 +1653,15 @@ def arvo_show(args) -> int:
 
 
 def arvo_dump(args) -> int:
-    state = load_state()
+    try:
+        dev = Arvo.open(args)
+    except RoccatError as e:
+        if args.device is not None:
+            raise
+        print(f"Keyboard not readable ({e}); exporting primary state from {arvo_state_path()}", file=sys.stderr)
+        state = load_state()
+    else:
+        state = load_state(dev.state_key(args.device))
     profiles = {str(n): {**state[n], "buttons": {str(b): a for b, a in sorted(state[n]["buttons"].items())}}
                 for n in parse_profiles(args.profile)}
     return write_toml(args, [f"Roccat Arvo profiles, dumped {datetime.date.today()} by roccat {VERSION}",
@@ -1436,15 +1672,14 @@ def arvo_dump(args) -> int:
 def arvo_apply(args) -> int:
     cfg = load_toml(args.file)
     targets = from_file(args, cfg)
-    state = load_state()
-    new = {n: arvo_merge(state[n], cfg[n], f"{args.file}: profile {n}: ") for n in targets}
-    return arvo_plan(args, Arvo.open(args), state, new, targets, args.force)
+    patches = {n: arvo_patch(cfg[n], f"{args.file}: profile {n}: ") for n in targets}
+    with arvo_session(args) as (dev, state, active):
+        return arvo_plan(args, dev, state, active, patches, args.force)
 
 
 def arvo_bind(args) -> int:
-    need(len(args.bindings) % 2 == 0, "bindings come in pairs: BUTTON ACTION [BUTTON ACTION ...]")
-    return arvo_change(args, {"buttons": {b.lower().lstrip("m"): a
-                                          for b, a in zip(args.bindings[::2], args.bindings[1::2])}})
+    buttons = cli_bindings(args.bindings, lambda b: b.lower().removeprefix("m"))
+    return arvo_change(args, {"buttons": buttons})
 
 
 def arvo_set(args) -> int:
@@ -1454,15 +1689,17 @@ def arvo_set(args) -> int:
     if args.game_mode:
         cfg["game_mode"] = args.game_mode == "on"
     if args.disable is not None:
-        keys = [k for k in args.disable.split(",") if k.strip()]
+        keys = args.disable.split(",")
+        need(all(k.strip() for k in keys), "--disable needs a list of keys or 'none'")
         cfg["disabled_keys"] = [] if args.disable.lower() == "none" else keys
     need(cfg, "nothing to set (see 'roccat arvo set --help')")
     return arvo_change(args, cfg)
 
 
 def arvo_sync(args) -> int:
-    state = load_state()
-    return arvo_plan(args, Arvo.open(args), state, state, parse_profiles(args.profile), force=True)
+    targets = parse_profiles(args.profile)
+    with arvo_session(args) as (dev, state, active):
+        return arvo_plan(args, dev, state, active, {n: state[n] for n in targets}, force=True)
 
 
 def arvo_game_mode(args) -> int:
@@ -1575,7 +1812,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("show", arvo_show, "summary of profiles", profiles=which + " (default all)")
     add("dump", arvo_dump, "export profiles as editable TOML", output, profiles=which + " (default all)")
     add("apply", arvo_apply, "load a TOML file (only keys present are changed)", arg("file"),
-        arg("--force", action="store_true", help="rewrite buttons even if unchanged"),
+        arg("--force", action="store_true", help="rewrite only the supplied settings and buttons, even if unchanged"),
         profiles="only these profiles from the file", dry_run=True)
     add("bind", arvo_bind, "bind macro keys: bind 1 key:ctrl+c 2 'seq:tap h,tap i'",
         arg("bindings", nargs="+", metavar="BUTTON ACTION"),

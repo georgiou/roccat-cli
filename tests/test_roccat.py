@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests
 """
 
 import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -316,6 +318,20 @@ steps = ["tap 1 100", "tap 2 100", "tap 3 100"]
         self.assertEqual(rc.NythProfile.read(self.dev, 4).decode()["buttons"]["left"], "click")
         self.assertEqual(json.loads(pathlib.Path(self.path("b.json")).read_text())["firmware"], 112)
 
+    def test_full_width_panel_name_round_trips_without_overwriting_masks(self):
+        name = "é" * 12  # 24 bytes, no NUL terminator
+        masks = self.fake.button_set[0][27:]
+        code, _, err = self.run_cli("set", "-p", "1", "--name", name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.button_set[0][3:], name.encode() + masks)
+        path = self.path("full.toml")
+        self.assertEqual(self.run_cli("dump", "-p", "1", "-o", path)[0], 0)
+        self.assertIn("No changes", self.run_cli("apply", path)[1])
+        self.assertIn("max 24 bytes", self.run_cli("set", "-p", "1", "--name", name + "a")[2])
+        self.assertEqual(len(self.fake.data_writes()), 1)
+        with self.assertRaisesRegex(rc.RoccatError, "max 31 bytes"):
+            rc.encode_macro({"name": "a" * 32, "steps": ["tap a"]})
+
     def test_copy_profile(self):
         self.run_cli("set", "-p", "1", "--cpi", "1200")
         code, out, err = self.run_cli("copy", "1", "2-5")
@@ -353,6 +369,51 @@ class NythSafetyTests(Base):
         self.assertIn("did not store what was written (buttons)", err)
         self.assertRegex(err, r"restore with: roccat nyth restore \S+nyth-\d+-\d+\.json")
 
+    def test_recovery_command_preserves_device_and_quotes_both_paths(self):
+        self.drop_writes(rc.R_BUTTONS)
+        device = "/dev/input/my mouse's config"
+        os.environ["XDG_STATE_HOME"] = self.path("user's state")
+        code, out, err = self.run_cli("-d", device, "bind", "-p", "1", "side1", "key:f5")
+        self.assertEqual(code, 1)
+        backup = out.split("Backup: ")[1].strip()
+        self.assertEqual(shlex.split(err.split("restore with: ")[1]),
+                         ["roccat", "nyth", "-d", device, "restore", backup])
+
+    def test_same_second_backups_never_replace_a_previous_backup(self):
+        clock = datetime.datetime(2026, 1, 1, 12, 34, 56)
+        with mock.patch.object(rc.datetime, "datetime") as dt:
+            dt.now.return_value = clock
+            code, out, err = self.run_cli("backup")
+            self.assertEqual(code, 0, err)
+            full = pathlib.Path(out.split("written to ")[1].strip())
+            original = full.read_bytes()
+            for polling in ("500", "250"):
+                self.assertEqual(self.run_cli("set", "-p", "1", "--polling", polling)[0], 0)
+        self.assertEqual(full.read_bytes(), original)
+        files = list(full.parent.iterdir())
+        self.assertEqual(len(files), 3)
+        saved = [json.loads(p.read_bytes())["profiles"] for p in files]
+        self.assertEqual(sorted(len(profiles) for profiles in saved), [1, 1, 5])
+        # Each automatic backup contains the state *before* the corresponding set.
+        self.assertEqual(sorted(bytes.fromhex(p["1"]["settings"])[18] for p in saved), [2, 3, 3])
+
+    def test_invalid_selectors_and_duplicate_bindings_do_not_write(self):
+        cfg = self.path("settings.toml", "[profiles.1]\npolling_rate=250\n[profiles.2]\npolling_rate=500")
+        path = self.path("before.json")
+        self.run_cli("backup", "-o", path)
+        self.run_cli("set", "-p", "1", "--polling", "250", "--no-backup")
+        self.fake.writes.clear()
+        for argv in [("apply", cfg, "-p", ""), ("restore", path, "-p", ""),
+                     ("set", "-p", "1,5-3", "--polling", "125"),
+                     ("set", "-p", "1", "--logo", "palette:3,6"),
+                     ("set", "-p", "1", "--color", "ff00ff", "--logo", ""),
+                     ("bind", "-p", "1", "left", "bogus", "left", "disabled"),
+                     ("bind", "-p", "1", "thumb1", "click", "side1", "menu")]:
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv)[0], 1)
+        self.assertEqual(self.fake.data_writes(), [])
+        self.assertFalse(os.path.exists(rc.state_dir("nyth")))
+
     def test_macro_mismatch_names_button_and_backup(self):
         self.drop_writes(rc.R_MACRO)
         code, out, err = self.run_cli("bind", "-p", "1", "shift-side1", "macro", "--step", "tap a")
@@ -361,6 +422,16 @@ class NythSafetyTests(Base):
         backup = out.split("Backup: ")[1].strip()
         self.assertTrue(pathlib.Path(backup).is_file())
         self.assertIn(f"restore with: roccat nyth restore {backup}", err)
+
+    def test_incomplete_macro_after_failed_write_can_be_recovered(self):
+        self.drop_writes(rc.R_MACRO)
+        code, out, _ = self.run_cli("bind", "-p", "1", "side1", "macro", "--step", "tap a")
+        self.assertEqual(code, 1)
+        backup = out.split("Backup: ")[1].strip()
+        # The current slot is empty; don't generate a second, unusable backup.
+        self.assertIn("--no-backup", self.run_cli("restore", backup)[2])
+        self.assertEqual(self.run_cli("restore", backup, "--no-backup")[0], 0)
+        self.assertEqual(self.fake.buttons[0], DEFAULT_BUTTONS)
 
     def test_mixed_button_and_macro_mismatch_without_backup(self):
         self.drop_writes(rc.R_BUTTONS)
@@ -487,6 +558,124 @@ class NythSafetyTests(Base):
         self.assertEqual(rc.POLLING[self.fake.settings[0][18]], 250)
         self.assertIn((1, rc.BUTTON_NAMES.index("side1")), self.fake.macros)
 
+    def test_restore_rejects_corrupt_full_length_reports_before_open(self):
+        # A valid change on profile 1 must not slip through before a bad profile 2.
+        first = rc.NythProfile.read(self.dev, 1).to_json()
+        first["settings"] = rc.checksum_settings(rc.encode_settings(DEFAULT_SETTINGS, {"polling_rate": 250})).hex()
+        second = rc.NythProfile.read(self.dev, 2).to_json()
+        self.fake.writes.clear()
+        for field, offset, val, message in [
+                ("buttons", 0, 0, "header"), ("buttons", 1, 12, "header"),
+                ("button_set", 2, 3, "expected profile 2"), ("settings", 2, 0, "expected profile 2"),
+                ("settings", 31, 0, "checksum"), ("settings", 3, 2, "sensitivity"),
+                ("settings", 4, 12, "sensitivity"), ("settings", 5, 0, "sensitivity"),
+                ("settings", 6, 0, "CPI"), ("settings", 6, 2, "CPI"),
+                ("settings", 7, 1, "CPI"), ("settings", 17, 5, "CPI"),
+                ("settings", 18, 4, "polling"), ("settings", 22, 4, "speed")]:
+            with self.subTest(field=field, offset=offset, val=val):
+                raw = bytearray.fromhex(second[field])
+                raw[offset] = val
+                if field == "settings" and offset < 31:
+                    raw = rc.checksum_settings(raw)
+                profiles = {"1": first, "2": {**second, field: raw.hex()}}
+                path = self.path("bad.json", json.dumps({"tool": "roccat-nyth", "profiles": profiles}))
+                code, _, err = self.run_cli("restore", path, "--no-backup", "--no-verify")
+                self.assertEqual(code, 1, err)
+                self.assertIn("profile 2", err)
+                self.assertIn(message, err)
+        rc.Nyth.open.assert_not_called()
+        self.assertEqual(self.fake.writes, [])
+
+    def test_raw_restore_does_not_install_unknown_lighting_effects(self):
+        raw = bytearray(self.fake.settings[1])
+        raw[20:22] = b"\xf0\xf1"
+        self.fake.settings[1] = rc.checksum_settings(raw)
+        path = self.path("effects.json")
+        self.assertEqual(self.run_cli("backup", "-o", path)[0], 0)
+        self.assertIn("No changes", self.run_cli("restore", path)[1])
+        self.run_cli("reset", "--yes", "--no-backup")
+        self.run_cli("set", "-p", "1", "--polling", "125", "--no-backup")
+        self.fake.writes.clear()
+        code, _, err = self.run_cli("restore", path)
+        self.assertEqual(code, 1)
+        self.assertIn("unknown lighting effect", err)
+        self.assertEqual(self.fake.data_writes(), [])
+
+    def test_maximum_macro_round_trips_through_raw_backup(self):
+        cfg = self.path("maximum.toml", '''
+[profiles.5]
+buttons.shift-side12 = "macro"
+[profiles.5.macros.shift-side12]
+loop = 255
+steps = ''' + json.dumps(["tap a 65535"] * 240))
+        self.assertEqual(self.run_cli("apply", cfg)[0], 0)
+        original = self.fake.macros[4, 39]
+        path = self.path("maximum.json")
+        self.assertEqual(self.run_cli("backup", "-o", path)[0], 0)
+        self.run_cli("reset", "--yes", "--no-backup")
+        code, _, err = self.run_cli("restore", path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.macros[4, 39], original)
+
+    def test_restore_rejects_invalid_macro_targets_and_metadata(self):
+        self.run_cli("bind", "-p", "1", "side1", "macro", "--step", "tap a", "--no-backup")
+        p = rc.NythProfile.read(self.dev, 1).to_json()
+        original = p["macros"]["side1"]
+        self.fake.writes.clear()
+        for offset, val in [(0, 2), (1, 3), (2, 0), (75, 0), (76, 255), (78, 0), (82, 3)]:
+            with self.subTest(offset=offset):
+                raw = bytearray.fromhex(original)
+                raw[offset] = val
+                p["macros"] = {"side1": raw.hex()}
+                path = self.path("bad.json", json.dumps({"tool": "roccat-nyth", "profiles": {"1": p}}))
+                code, _, err = self.run_cli("restore", path)
+                self.assertEqual(code, 1, err)
+                self.assertIn("side1", err)
+        p["macros"] = {"side1": original, "thumb1": original}
+        path = self.path("bad.json", json.dumps({"tool": "roccat-nyth", "profiles": {"1": p}}))
+        self.assertIn("duplicate", self.run_cli("restore", path)[2])
+        self.assertEqual(self.fake.writes, [])
+
+    def test_stale_or_corrupt_read_cannot_be_backed_up_and_written(self):
+        for section in (self.fake.settings, self.fake.buttons, self.fake.button_set):
+            with self.subTest(report=section[0][0]):
+                original = section[0]
+                section[0] = section[1]
+                code, _, err = self.run_cli("set", "-p", "1", "--polling", "250")
+                self.assertEqual(code, 1)
+                self.assertIn("expected profile 1", err)
+                section[0] = original
+        self.fake.settings[0] = self.fake.settings[0][:-2] + b"\0\0"
+        self.assertIn("checksum", self.run_cli("reset", "--yes")[2])
+        self.assertFalse(os.path.exists(rc.state_dir("nyth")))
+        self.assertEqual(self.fake.data_writes(), [])
+
+    def test_bad_macro_reply_fails_verification_with_recovery_hint(self):
+        get = self.fake.get_feature
+        for n, (part, offset) in enumerate([(1, 0), (1, 1), (2, 1), (1, 2), (1, 3)], 1):
+            with self.subTest(part=part, offset=offset):
+                def corrupt(rid, size):
+                    raw = bytearray(get(rid, size))
+                    if rid == rc.R_MACRO and raw[1] == part:
+                        raw[offset] ^= 1
+                    return bytes(raw)
+
+                with mock.patch.object(self.fake, "get_feature", corrupt):
+                    code, _, err = self.run_cli("bind", "-p", str(n), "side1", "macro", "--step", "tap a")
+                self.assertEqual(code, 1, err)
+                self.assertIn("could not verify", err)
+                self.assertIn("restore with:", err)
+
+    def test_invalid_control_or_profile_reply_blocks_changes(self):
+        get = self.fake.get_feature
+        for report in (b"\x05\x03\0\x05", b"\x05\x04\x05\x05", b"\x05\x04\0\0", b"\x05\x04\0\x06"):
+            with mock.patch.object(self.fake, "get_feature", return_value=report):
+                self.assertEqual(self.run_cli("profile", "3")[0], 1)
+        with mock.patch.object(self.fake, "get_feature", side_effect=lambda r, s:
+                               b"\x07\x01\0" if r == rc.R_CONTROL else get(r, s)):
+            self.assertEqual(self.run_cli("set", "-p", "1", "--polling", "125")[0], 1)
+        self.assertEqual(self.fake.data_writes(), [])
+
     def test_wrong_interface_is_refused(self):
         self.fake.settings[0] = bytes(33)
         code, _, err = self.run_cli("show", "-p", "1")
@@ -560,6 +749,22 @@ class ArvoCliTests(Base):
         out = self.run_cli("info")[1]
         self.assertIn("Firmware:       1.05", out)
         self.assertIn("Disabled keys:  tab", out)
+
+    def test_bad_active_profile_reply_cannot_select_a_button_target(self):
+        for reply in (bytes([rc.A_KEY_MASK, 3]), bytes([rc.A_PROFILE, 0]), bytes([rc.A_PROFILE, 6])):
+            with self.subTest(reply=reply), mock.patch.object(self.fake, "get_feature", return_value=reply):
+                for argv in (("bind", "1", "key:a"), ("profile", "--reapply")):
+                    code, _, err = self.run_cli(*argv)
+                    self.assertEqual(code, 1, err)
+                    self.assertTrue(err)
+        self.assertEqual(self.fake.writes, [])
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
+
+    def test_invalid_mode_and_mask_are_not_silently_displayed(self):
+        self.fake.mode = 2
+        self.assertIn("invalid Arvo game mode", self.run_cli("info")[2])
+        self.fake.mode, self.fake.mask = 1, 0x20
+        self.assertIn("invalid Arvo key mask", self.run_cli("show")[2])
 
     def test_bind_writes_button_report(self):
         code, out, err = self.run_cli("bind", "1", "key:ctrl+c", "M2", "seq:tap h,tap i")
@@ -645,6 +850,127 @@ buttons = { 1 = "key:a" }
         self.assertEqual(self.run_cli("bind", "1", "key:a")[0], 130)
         self.assertEqual(rc.load_state()[1]["buttons"], {1: "key:a"})
 
+    def test_interrupt_reports_failed_state_save_and_retains_exit_status(self):
+        self.dev.sleep = mock.Mock(side_effect=KeyboardInterrupt)
+        with mock.patch.object(rc, "save_state", side_effect=OSError("disk full")):
+            code, _, err = self.run_cli("bind", "1", "key:a")
+        self.assertEqual(code, 130)
+        self.assertIn("profiles.json", err)
+        self.assertIn("disk full", err)
+        self.assertIn("wrote button 1", err)
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
+
+    def test_read_modify_write_uses_snapshot_after_device_lock(self):
+        # Another process finishes a bind immediately before this one acquires the device lock.
+        self.run_cli("bind", "1", "key:a")
+        path = self.path("later.toml", '[profiles.1.buttons]\n3 = "key:c"')
+
+        def finish_first_writer(args):
+            rc.Arvo.open.side_effect = None
+            self.assertEqual(self.run_cli("bind", "2", "key:b")[0], 0)
+            return self.dev
+
+        for cmd in [("apply", path), ("bind", "3", "key:c"), ("sync", "-p", "1")]:
+            with self.subTest(cmd=cmd):
+                self.run_cli("bind", "2", "key:d", "3", "key:e")
+                rc.Arvo.open.side_effect = finish_first_writer
+                self.assertEqual(self.run_cli(*cmd)[0], 0)
+                self.assertEqual(rc.load_state()[1]["buttons"][2], "key:b")
+                self.assertEqual(self.fake.strokes(1, 2), [("b", 1), ("b", 0)])
+
+    def test_concurrent_keyboard_cannot_claim_same_state(self):
+        args = rc.build_parser().parse_args(["arvo", "-d", "/dev/hidraw1", "bind", "1", "key:a"])
+        with rc.arvo_session(args):
+            code, _, err = self.run_cli("-d", "/dev/hidraw2", "bind", "1", "key:b")
+            self.assertEqual(code, 1)
+            self.assertIn("in use", err)
+            self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.run_cli("-d", "/dev/hidraw2", "bind", "1", "key:b")[0], 0)
+
+    def test_two_keyboards_keep_separate_bindings_settings_and_backups(self):
+        first, second = self.fake, FakeArvo()
+        first.usb_identifier, second.usb_identifier = "usb:port-a", "usb:port-b"
+        dev2 = rc.Arvo(second, sleep=lambda s: None)
+        self.assertEqual(self.run_cli("-d", "/dev/hidraw1", "bind", "1", "key:a")[0], 0)
+        self.assertEqual(self.run_cli("set", "--game-mode", "off", "--disable", "lwin")[0], 0)
+        primary = pathlib.Path(rc.arvo_state_path())
+        before = primary.read_bytes()
+        # The second device now has the same hidraw number the first used to have.
+        rc.Arvo.open.return_value = dev2
+        self.assertIn("no saved profiles", self.run_cli("sync")[2])
+        self.assertEqual(second.writes, [])
+        self.assertEqual(self.run_cli("-d", "/dev/hidraw1", "bind", "1", "key:a")[0], 0)
+        self.assertIn((1, 1), second.buttons)
+        self.assertEqual(self.run_cli("bind", "1", "key:b")[0], 0)
+        secondary, = primary.parent.glob("profiles-*.json")
+        self.assertEqual(json.loads(secondary.with_suffix(".json.bak").read_bytes())
+                         ["profiles"]["1"]["buttons"]["1"], "key:a")
+        self.assertIn('1 = "key:b"', self.run_cli("dump", "-p", "1")[1])
+        self.assertIn("key:b", self.run_cli("show", "-p", "1")[1])
+        self.assertEqual(self.run_cli("profile", "--reapply")[0], 0)
+        self.assertEqual((second.mode, second.mask), (1, 16))
+        self.assertEqual(primary.read_bytes(), before)
+        rc.Arvo.open.return_value = self.dev
+        self.assertIn("No changes", self.run_cli("-d", "/dev/hidraw9", "bind", "1", "key:a")[1])
+        self.assertEqual(self.run_cli("sync", "-p", "1")[0], 0)
+        self.assertEqual((first.mode, first.mask), (0, 1))
+        self.assertEqual(first.strokes(1, 1), [("a", 1), ("a", 0)])
+        self.assertEqual(second.strokes(1, 1), [("b", 1), ("b", 0)])
+
+    def test_legacy_state_claim_preserves_offline_export_and_dry_run(self):
+        path = pathlib.Path(rc.arvo_state_path())
+        path.parent.mkdir()
+        old = '{"profiles":{"1":{"buttons":{"1":"key:a"}}}}'
+        path.write_text(old)
+        self.fake.usb_identifier = "usb:port-a"
+        self.assertIn("No changes", self.run_cli("bind", "1", "key:a", "-n")[1])
+        self.assertEqual(path.read_text(), old)
+        self.assertFalse(path.with_suffix(".json.bak").exists())
+        self.assertIn("No changes", self.run_cli("bind", "1", "key:a")[1])
+        self.assertEqual(json.loads(path.read_text())["device"], self.dev.state_key(None))
+        self.assertEqual(path.with_suffix(".json.bak").read_text(), old)
+        rc.Arvo.open.side_effect = rc.RoccatError("no keyboard")
+        self.assertIn('1 = "key:a"', self.run_cli("dump", "-p", "1")[1])
+        self.assertIn("key:a", self.run_cli("show", "-p", "1")[1])
+        self.assertEqual(self.run_cli("-d", "/dev/hidraw9", "dump")[0], 1)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_force_is_limited_to_supplied_buttons_and_settings(self):
+        self.run_cli("bind", "1", "key:a", "2", "key:b")
+        self.run_cli("game-mode", "off")
+        self.fake.writes.clear()
+        cfg = self.path("one.toml", '[profiles.1.buttons]\n1 = "key:a"')
+        code, out, err = self.run_cli("apply", cfg, "--force", "-n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("buttons.1: unchanged; rewriting", out)
+        self.assertNotIn("buttons.2", out)
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.run_cli("apply", cfg, "--force")[0], 0)
+        self.assertEqual(self.fake.writes, [self.fake.buttons[1, 1]])
+        self.assertEqual(self.fake.mode, 0)
+        self.assertEqual(rc.load_state()[1]["buttons"], {1: "key:a", 2: "key:b"})
+        self.fake.writes.clear()
+        name = self.path("name.toml", '[profiles.1]\nname = "Local"')
+        self.assertEqual(self.run_cli("apply", name, "--force")[0], 0)
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(rc.load_state()[1]["name"], "Local")
+        mask = self.path("mask.toml", '[profiles.1]\ndisabled_keys = ["tab"]')
+        self.assertEqual(self.run_cli("apply", mask, "--force")[0], 0)
+        self.assertEqual(self.fake.writes, [bytes([rc.A_KEY_MASK, 16])])
+
+    def test_mode_and_mask_update_independently(self):
+        self.fake.mode = 0  # mode key toggled since the last profile activation
+        mask = self.path("mask.toml", '[profiles.1]\ndisabled_keys = ["menu"]')
+        self.assertEqual(self.run_cli("apply", mask)[0], 0)
+        self.assertEqual(self.fake.mode, 0)
+        self.assertEqual(self.fake.writes, [bytes([rc.A_KEY_MASK, 4])])
+        self.fake.mask = 1
+        self.assertEqual(self.run_cli("set", "--game-mode", "off")[0], 0)
+        self.assertEqual(self.fake.mask, 1)
+        self.assertEqual(self.fake.writes[-1], bytes([rc.A_MODE_KEY, 0]))
+        self.assertEqual(self.run_cli("sync")[0], 0)
+        self.assertEqual(self.fake.writes[-2:], [bytes([rc.A_MODE_KEY, 0]), bytes([rc.A_KEY_MASK, 4])])
+
     def test_bind_other_profile_doesnt_touch_game_mode(self):
         self.run_cli("bind", "-p", "3", "5", "key:f12")
         self.assertEqual(set(self.fake.buttons), {(3, 5)})
@@ -695,6 +1021,16 @@ disabled_keys = []
         self.assertIn("1-5", err)
         self.assertEqual(self.fake.writes, [])
 
+    def test_ambiguous_bindings_masks_and_selectors_are_rejected(self):
+        cfg = self.path("input.toml", '[profiles.1.buttons]\n1="key:a"\n[profiles.2.buttons]\n2="key:b"')
+        for argv in [("apply", cfg, "-p", ""), ("apply", cfg, "-p", "1,9-2"),
+                     ("bind", "M1", "bogus", "1", "key:b"), ("bind", "1", "key:a", "1", "key:b"),
+                     ("bind", "mm1", "key:b"), ("set", "--disable", ""), ("set", "--disable", "lwin,,rwin")]:
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv)[0], 1)
+        self.assertEqual(self.fake.writes, [])
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
+
     def test_bad_arvo_toml_cannot_write_an_earlier_profile(self):
         for setting in ('game_mode = "false"', 'name = 2', 'buttons.01 = "key:b"', 'buttons."²" = "key:b"',
                         'buttons.1 = "key:ctrl++b"', 'buttons.1 = []', 'disabled_keys = ["tab", false]'):
@@ -739,6 +1075,7 @@ disabled_keys = []
     def test_damaged_state_file_is_reported(self):
         os.makedirs(os.path.dirname(rc.arvo_state_path()))
         for text in ("{", "[]", "{}", '{"profiles": {"6": {}}}', '{"profiles": {"1": 3}}',
+                     '{"profiles": {"1": {"buttons": {"1":"bad", "1":"key:b"}}}}',
                      '{"tool": "roccat-nyth", "profiles": {"1": {}}}', '{"format": 2, "profiles": {"1": {}}}',
                      '{"profiles": {"1": {"name": null}}}', '{"profiles": {"1": {"buttons": {"x": "key:a"}}}}'):
             pathlib.Path(rc.arvo_state_path()).write_text(text)
@@ -804,6 +1141,19 @@ class HidrawTests(unittest.TestCase):
                 self.uevent.write_text(f"HID_ID=0003:00001E7D:0000{product}\n")
                 dev = tool.open(mock.Mock(device=str(self.alias), verbose=False))
                 os.close(dev.t.fd)
+        self.ioctl.assert_not_called()
+
+    def test_arvo_identifier_tracks_usb_port_and_serial_not_hidraw_alias(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:000030D4\n")
+        dev = self.open_device(rc.Arvo, str(self.alias))
+        key = dev.state_key(str(self.alias))
+        self.assertEqual(key, dev.state_key(str(self.path)))
+        serial = self.interface.parent.parent / "serial"
+        serial.write_text("ABC123\n")
+        with_serial = dev.state_key(None)
+        self.assertNotEqual(key, with_serial)
+        serial.write_text("ABC124\n")
+        self.assertNotEqual(with_serial, dev.state_key(None))
         self.ioctl.assert_not_called()
 
     def test_explicit_device_must_match_before_any_feature_report(self):
@@ -936,11 +1286,27 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(found(rc.Nyth), [("/dev/hidraw3", 0), ("/dev/hidraw4", 1)])
             self.assertEqual(found(rc.Arvo), [("/dev/hidraw5", 0)])
 
+    def test_atomic_json_preserves_adjacent_files_and_cleans_up_on_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = pathlib.Path(root, "profiles.json")
+            adjacent = pathlib.Path(root, "profiles.json.tmp")
+            adjacent.write_text("unrelated")
+            target.write_text("old")
+            with mock.patch.object(rc.json, "dump", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    rc.write_json(str(target), {"new": 1})
+            self.assertEqual(target.read_text(), "old")
+            rc.write_json(str(target), {"new": 2})
+            self.assertEqual(json.loads(target.read_text()), {"new": 2})
+            self.assertEqual(adjacent.read_text(), "unrelated")
+            self.assertEqual(set(target.parent.iterdir()), {target, adjacent})
+
     def test_profile_lists_and_symlink_names(self):
         self.assertEqual(rc.parse_profiles("1,3-5,3"), [1, 3, 4, 5])
         self.assertEqual(rc.parse_profiles(None, default=[2]), [2])
-        with self.assertRaises(rc.RoccatError):
-            rc.parse_profiles("6")
+        for bad in ("6", "5-1", "1,4-3", "1,9-2", "0-1", "1-6", "", "1,", "9" * 5000):
+            with self.subTest(bad=bad), self.assertRaises(rc.RoccatError):
+                rc.parse_profiles(bad)
         with mock.patch.object(rc.sys, "argv", ["/usr/bin/roccat-arvo"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(rc.main(["actions"]), 0)

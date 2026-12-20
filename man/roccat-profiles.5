@@ -20,7 +20,10 @@ to
 .B apply
 merges: profiles that are not in the file are left alone, and within a profile
 only the keys that are present are changed.
-A complete dump applied unchanged does nothing.
+A complete dump applied unchanged does nothing by default.
+On the Arvo,
+.B apply \-\-force
+resends only the supplied fields, even when unchanged.
 .PP
 The top\-level key
 .B format = 1
@@ -102,7 +105,7 @@ is given.
 .SS [profiles.N.side_panel]
 .TP
 .BR name " = " \fISTRING
-Name of the fitted side panel, up to 23 bytes.
+Name of the fitted side panel, up to 24 UTF\-8 bytes.
 .TP
 .BR singles ", " doubles " = " \fIN
 Bit masks of the single and double buttons fitted, as the mouse stores them.

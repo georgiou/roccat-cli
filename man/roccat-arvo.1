@@ -39,6 +39,7 @@ Game mode and the disabled keys are single settings on the keyboard.
 They are kept per profile in the state file and sent when a profile is
 activated.
 Changing them on a profile that is not active only updates the state file.
+On the active profile, changing just one of these settings leaves the other alone.
 .PP
 .B \-d
 and
@@ -76,10 +77,11 @@ Write the profiles from the state file as TOML, in the format described in
 Load a TOML file.
 Only the keys present in the file are changed.
 .B \-\-force
-writes the macro keys again even when the state file says they are unchanged.
+resends the supplied macro keys and active profile settings even when the
+state file says they are unchanged. Omitted keys are never forced.
 .TP
 \fBbind\fR [\fB\-p\fR \fILIST\fR] \fIBUTTON ACTION\fR [\fIBUTTON ACTION\fR...]
-Bind macro keys.
+Bind macro keys. A key may not be specified twice, even under different names.
 .I BUTTON
 is
 .B 1
@@ -124,10 +126,13 @@ are accepted as short forms.
 .RE
 .TP
 .BR sync " [" \-p " " \fILIST\fR ]
-Write the state file to the keyboard again: every recorded macro key, and the
-active profile's game mode.
-Use it on a new machine after copying the state file, or when the keyboard and
-the state file may have drifted apart.
+Write every recorded macro key for the selected profiles and, if the active
+profile is selected, its game mode and disabled keys. This requires an existing
+state file for the selected keyboard. To transfer settings to a different
+computer or USB port, use
+.B dump
+and
+.BR "apply FILE \-\-force" .
 .TP
 .BR game\-mode " [" on | off ]
 Without an argument, print game mode as read from the keyboard.
@@ -192,15 +197,33 @@ Timed macros, media keys, timers, starting applications and switching
 profiles from a macro key are done by a host program in roccat\-tools, not by
 the keyboard, and are not available.
 .SH FILES
+Each keyboard is identified by USB port and, when available, serial number.
+Changing ports can select a new state file. Two keyboards without serial
+numbers plugged into the same port at different times cannot be distinguished.
+An older file without an identifier is assigned to the first keyboard updated
+or activated. Use
+.B \-d
+to select the intended keyboard when upgrading.
 .TP
 .I ~/.local/state/roccat\-arvo/profiles.json
-The state file is updated after each changed profile.
+The first keyboard's file. Without a readable keyboard and without
+.BR \-d ,
+.B show
+and
+.B dump
+use this file.
+.TP
+.I ~/.local/state/roccat\-arvo/profiles\-ID.json
+Separate files for additional keyboards.
+.PP
+The selected state file is updated after each changed profile.
 If a write fails partway through a profile, completed writes are recorded.
 Failed and unattempted bindings keep their last recorded values.
 Repeat the command to finish the changes.
-.TP
-.I ~/.local/state/roccat\-arvo/profiles.json.bak
-The state file as it was before the last change.
+.PP
+Each file's previous version has a
+.B .bak
+suffix.
 .SH EXAMPLES
 Bind M1 on the active profile and M3 on profile 2:
 .PP

@@ -86,6 +86,7 @@ a mix
 .RB ( 1,3\-5 )
 or
 .BR all .
+Empty lists, descending ranges and endpoints outside 1 to 5 are rejected.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -102,7 +103,7 @@ Invalid command\-line usage.
 .SH ENVIRONMENT
 .TP
 .B XDG_STATE_HOME
-Directory for backups and the Arvo state file.
+Directory for backups and Arvo state files.
 Default:
 .IR ~/.local/state .
 .SH FILES
@@ -116,7 +117,10 @@ Replug a device if it was connected before the rule was installed.
 Automatic Nyth backups.
 .TP
 .I ~/.local/state/roccat\-arvo/profiles.json
-The Arvo state file.
+The primary Arvo state file. Additional keyboards use
+.I profiles\-ID.json
+in the same directory; see
+.BR roccat\-arvo (1).
 .SH EXAMPLES
 .EX
 roccat nyth info
