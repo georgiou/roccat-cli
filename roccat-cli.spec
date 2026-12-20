@@ -4,9 +4,8 @@ Release:        1%{?dist}
 Summary:        Command-line configuration for Roccat Nyth mice and Arvo keyboards
 
 License:        GPL-2.0-or-later
-# There is no public upstream yet. Build the tarball with "make dist"; when the
-# project is published, add URL: and turn Source0 into a full download URL.
-Source0:        %{name}-%{version}.tar.gz
+URL:            https://github.com/georgiou/roccat-cli
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 BuildArch:      noarch
 BuildRequires:  make
