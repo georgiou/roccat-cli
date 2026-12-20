@@ -138,7 +138,9 @@ Every Nyth command that writes (`apply`, `set`, `bind`, `copy`, `restore`) works
 
 If the mouse rejects a write or the read-back fails or differs, the command exits with status 1 and prints the `roccat nyth restore …` command for the backup it just made. A macro mismatch names the affected button. `--no-backup` and `--no-verify` skip steps 3 and 5.
 
-Config files, backups and command-line values are validated before anything is sent, so a bad file writes nothing. The replies from the mouse are checked too, so pointing `-d` at the wrong hidraw node is refused.
+Config files, backups and command-line values are validated before settings are written.
+
+For both devices, `roccat` checks the opened hidraw node in Linux sysfs before sending any feature reports. Its USB vendor, product and configuration interface (0) must match, even with `-d`. If the node can't be verified, use `roccat nyth list` or `roccat arvo list` to check which interfaces are visible. An incomplete feature read or write stops the operation and reports the expected and actual byte counts.
 
 `-v` prints every HID report as hex on standard error. For the first run on real hardware:
 

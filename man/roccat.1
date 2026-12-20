@@ -66,6 +66,9 @@ These options go between the device name and the command:
 Use this hidraw node, for example
 .IR /dev/hidraw3 ,
 instead of detecting the device.
+In either case, the opened node must be a USB hidraw device with the expected
+vendor, product and configuration interface (0).
+If these cannot be verified through sysfs, no feature reports are sent.
 .TP
 .B \-v, \-\-verbose
 Print every HID report sent and received, in hex, on standard error.
@@ -90,7 +93,7 @@ Success, including a dry run and "No changes".
 .TP
 .B 1
 An error: bad input, device not found or not accessible, a write the device
-rejected, or a read\-back that differs from what was written.
+rejected, an incomplete feature transfer, or a read\-back that differs from what was written.
 .B list
 also exits 1 when no device is connected.
 .TP

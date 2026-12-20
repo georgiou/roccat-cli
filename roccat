@@ -25,12 +25,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import tomllib
 
 VERSION = "2.1.1"
 VENDOR_ID = 0x1E7D
+SYS_DEV_CHAR = "/sys/dev/char"
 PROFILES = range(1, 6)  # both devices have 5 profiles, numbered 1-5 everywhere here
 
 
@@ -174,26 +176,37 @@ def _ioc(nr: int, size: int) -> int:
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr  # _IOC(_IOC_READ|_IOC_WRITE, 'H', nr, size)
 
 
+def _usb_identity(node: str) -> tuple[int, int, int] | None:
+    """Read USB vendor, product and interface from a hidraw sysfs directory."""
+    try:
+        hid = os.path.realpath(os.path.join(node, "device"), strict=True)
+        with open(os.path.join(hid, "uevent"), "rb") as f:
+            # HID_ID starts with the bus number (0003 = BUS_USB).
+            match = re.search(rb"^HID_ID=0003:([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$", f.read(), re.M)
+    except OSError:
+        return None
+    if not match:
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(hid), "bInterfaceNumber")) as f:
+            interface = int(f.read(), 16)
+    except (OSError, ValueError):
+        interface = -1
+    return int(match[1], 16), int(match[2], 16), interface
+
+
 def find_devices(products: dict[int, str], sysfs: str = "/sys/class/hidraw") -> list[dict]:
     """Matching hidraw nodes, with their USB interface number (-1 if unknown)."""
     found = []
     for node in sorted(glob.glob(os.path.join(sysfs, "hidraw*")),
                        key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)):
-        try:
-            with open(os.path.join(node, "device", "uevent")) as f:
-                m = re.search(r"^HID_ID=\w+:(\w+):(\w+)$", f.read(), re.M)
-        except OSError:
+        identity = _usb_identity(node)
+        if identity is None:
             continue
-        if not m or int(m[1], 16) != VENDOR_ID or int(m[2], 16) not in products:
-            continue
-        try:
-            intf_dir = os.path.dirname(os.path.realpath(os.path.join(node, "device")))
-            with open(os.path.join(intf_dir, "bInterfaceNumber")) as f:
-                intf = int(f.read(), 16)
-        except (OSError, ValueError):
-            intf = -1
-        found.append({"path": "/dev/" + os.path.basename(node), "interface": intf,
-                      "model": products[int(m[2], 16)]})
+        vendor, product, interface = identity
+        if vendor == VENDOR_ID and product in products:
+            found.append({"path": "/dev/" + os.path.basename(node), "interface": interface,
+                          "model": products[product]})
     return found
 
 
@@ -212,14 +225,35 @@ class Hidraw:
             os.close(self.fd)
             raise RoccatError(f"{path} is in use by another roccat process")
 
+    def usb_identity(self) -> tuple[int, int, int] | None:
+        # Check the locked descriptor, not a pathname that may have been reassigned.
+        st = os.fstat(self.fd)
+        if not stat.S_ISCHR(st.st_mode):
+            return None
+        node = os.path.join(SYS_DEV_CHAR, f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}")
+        try:
+            subsystem = os.readlink(os.path.join(node, "subsystem"))
+        except OSError:
+            return None
+        if os.path.basename(subsystem) != "hidraw":
+            return None
+        return _usb_identity(node)
+
+    def _feature(self, nr: int, buf: bytearray) -> None:
+        # A mutable buffer keeps its original size even when the kernel transfers fewer bytes.
+        size = len(buf)
+        count = fcntl.ioctl(self.fd, _ioc(nr, size), buf, True)
+        if count != size:
+            raise OSError(f"expected {size} bytes, got {count}")
+
     def get_feature(self, report_id: int, size: int) -> bytes:
         buf = bytearray(size)
         buf[0] = report_id
-        fcntl.ioctl(self.fd, _ioc(0x07, size), buf, True)  # HIDIOCGFEATURE
+        self._feature(0x07, buf)  # HIDIOCGFEATURE
         return bytes(buf)
 
     def set_feature(self, data: bytes) -> None:
-        fcntl.ioctl(self.fd, _ioc(0x06, len(data)), bytearray(data), True)  # HIDIOCSFEATURE
+        self._feature(0x06, bytearray(data))  # HIDIOCSFEATURE
 
 
 class Device:
@@ -252,11 +286,25 @@ class Device:
     @classmethod
     def open(cls, args) -> "Device":
         path = args.device
-        if not path:
-            devs = [d for d in find_devices(cls.PRODUCTS) if d["interface"] in (cls.CONFIG_INTERFACE, -1)]
-            need(devs, f"no Roccat {cls.NAME} found (is it plugged in? try 'roccat {cls.CMD} list')")
+        if path is None:
+            devs = [d for d in find_devices(cls.PRODUCTS) if d["interface"] == cls.CONFIG_INTERFACE]
+            need(devs, f"no Roccat {cls.NAME} configuration interface found (try 'roccat {cls.CMD} list')")
             path = devs[0]["path"]
-        return cls(Hidraw(path), trace=args.verbose)
+        transport = Hidraw(path)
+        try:
+            identity = transport.usb_identity()
+            need(identity is not None, f"{path}: cannot verify USB hidraw device in sysfs")
+            vendor, product, interface = identity
+            need(vendor == VENDOR_ID and product in cls.PRODUCTS,
+                 f"{path}: USB device {vendor:04x}:{product:04x} is not a Roccat {cls.NAME}")
+            need(interface != -1, f"{path}: cannot verify the USB interface number")
+            need(interface == cls.CONFIG_INTERFACE,
+                 f"{path}: USB interface {interface} is not the {cls.NAME} configuration interface "
+                 f"({cls.CONFIG_INTERFACE})")
+            return cls(transport, trace=args.verbose)
+        except BaseException:
+            os.close(transport.fd)
+            raise
 
     def firmware_str(self) -> str:
         fw = self.firmware()
@@ -270,7 +318,7 @@ def cmd_list(args) -> int:
         print(f"No Roccat {cls.NAME} found.")
         return 1
     for d in devs:
-        role = "config" if d["interface"] == cls.CONFIG_INTERFACE else cls.OTHER_INTERFACE
+        role = {cls.CONFIG_INTERFACE: "config", -1: "unknown"}.get(d["interface"], cls.OTHER_INTERFACE)
         print(f"{d['path']}  {d['model']}  interface {d['interface']} ({role})")
     return 0
 
@@ -1331,9 +1379,12 @@ def arvo_show(args) -> int:
     state, active = load_state(), None
     try:
         dev = Arvo.open(args)
-        active, hw = dev.active_profile(), (dev.game_mode(), keys_from_mask(dev.key_mask()))
     except RoccatError as e:
+        if args.device is not None:
+            raise
         print(f"(keyboard not readable: {e})\n")
+    else:
+        active, hw = dev.active_profile(), (dev.game_mode(), keys_from_mask(dev.key_mask()))
     for n in parse_profiles(args.profile):
         p = state[n]
         print(f"Profile {n}  {p['name']}{'  [active]' if n == active else ''}")

@@ -690,6 +690,158 @@ disabled_keys = []
 
 # ---------------------------------------------------------------------------- shared
 
+class HidrawTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.path = root / "hidraw3"
+        self.path.touch()
+        self.alias = root / "mouse"
+        self.alias.symlink_to(self.path)
+        # Simulate the device number on the open fd, independently of the path used to open it.
+        st = os.stat(os.devnull)
+        self.node = root / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+        self.node.mkdir()
+        (root / "hidraw").mkdir()
+        (self.node / "subsystem").symlink_to(root / "hidraw")
+        hid = root / "usb-interface" / "hid-device"
+        hid.mkdir(parents=True)
+        (self.node / "device").symlink_to(hid)
+        self.uevent = hid / "uevent"
+        self.interface = hid.parent / "bInterfaceNumber"
+        self.interface.write_text("00\n")
+        self.enterContext(mock.patch.object(rc, "SYS_DEV_CHAR", str(root)))
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root)}))
+        self.enterContext(mock.patch.object(rc.os, "fstat", return_value=st))
+        self.ioctl = self.enterContext(mock.patch.object(rc.fcntl, "ioctl"))
+
+    def open_device(self, tool, path=None):
+        dev = tool.open(mock.Mock(device=path, verbose=False))
+        self.addCleanup(os.close, dev.t.fd)
+        return dev
+
+    def test_verified_config_nodes_accept_symlinks(self):
+        for tool, product in [(rc.Nyth, "2E7C"), (rc.Nyth, "2E7D"), (rc.Arvo, "30D4")]:
+            with self.subTest(product=product):
+                self.uevent.write_text(f"HID_ID=0003:00001E7D:0000{product}\n")
+                dev = tool.open(mock.Mock(device=str(self.alias), verbose=False))
+                os.close(dev.t.fd)
+        self.ioctl.assert_not_called()
+
+    def test_explicit_device_must_match_before_any_feature_report(self):
+        for identity, interface in [("0003:0000046D:00002E7C", "00"),  # vendor
+                                    ("0003:00001E7D:000030D4", "00"),  # other Roccat model
+                                    ("0005:00001E7D:00002E7C", "00"),  # non-USB bus
+                                    ("0003:00001E7D:00002E7C", "01"),  # keyboard interface
+                                    ("0003:00001E7D:00002E7C", "?"),
+                                    ("not a HID ID", "00")]:
+            with self.subTest(identity=identity, interface=interface):
+                self.uevent.write_text(f"HID_ID={identity}\n")
+                self.interface.write_text(interface)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = rc.main(["nyth", "-d", str(self.alias), "reset", "--yes", "--no-backup"])
+                self.assertEqual(code, 1)
+                self.assertIn(str(self.alias), err.getvalue())
+                self.ioctl.assert_not_called()
+        # Rejection must release the lock, even after repeated failed opens.
+        self.interface.write_text("00\n")
+        self.uevent.write_text("HID_ID=0003:00001E7D:00002E7C\n")
+        self.open_device(rc.Nyth, str(self.alias))
+
+    def test_autodetection_skips_unknown_interfaces_and_rechecks_open_fd(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:000030D4\n")
+        candidates = [{"path": str(self.path), "interface": -1}]
+        with mock.patch.object(rc, "find_devices", return_value=candidates):
+            with self.assertRaises(rc.RoccatError):
+                self.open_device(rc.Arvo)
+            candidates[0]["interface"] = 0
+            with self.assertRaises(rc.RoccatError):
+                self.open_device(rc.Nyth)
+            self.open_device(rc.Arvo)
+        self.ioctl.assert_not_called()
+
+    def test_unverifiable_interface_and_non_hidraw_nodes_are_refused(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:000030D4\n")
+        self.interface.unlink()
+        with self.assertRaises(rc.RoccatError):
+            self.open_device(rc.Arvo, str(self.path))
+        self.interface.write_text("00\n")
+        (self.node / "subsystem").unlink()
+        with self.assertRaises(rc.RoccatError):
+            self.open_device(rc.Arvo, str(self.path))
+        self.ioctl.assert_not_called()
+
+    def test_short_button_read_cannot_replace_a_backup(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:00002E7C\n")
+        dev = self.open_device(rc.Nyth, str(self.path))
+        dev.sleep = lambda seconds: None
+        fake = FakeNyth()
+
+        def transfer(fd, request, buf, mutate):
+            if request == rc._ioc(0x06, len(buf)):
+                fake.set_feature(buf)
+                return len(buf)
+            data = fake.get_feature(buf[0], len(buf))
+            if buf[0] == rc.R_BUTTONS:
+                data = data[:60]  # valid report header, truncated payload
+            buf[:len(data)] = data
+            return len(data)
+
+        self.ioctl.side_effect = transfer
+        backup = self.path.with_name("backup.json")
+        backup.write_text("previous backup")
+        with mock.patch.object(rc.Nyth, "open", return_value=dev), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = rc.main(["nyth", "backup", "-o", str(backup)])
+        self.assertEqual(code, 1)
+        self.assertIn("expected 123 bytes, got 60", err.getvalue())
+        self.assertEqual(backup.read_text(), "previous backup")
+        self.assertEqual(fake.data_writes(), [])
+
+    def test_short_arvo_button_write_is_not_saved(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:000030D4\n")
+        dev = self.open_device(rc.Arvo, str(self.path))
+
+        def transfer(fd, request, buf, mutate):
+            if buf[0] == rc.A_PROFILE:
+                buf[1] = 1
+                return len(buf)
+            self.assertEqual(buf[0], rc.A_BUTTON)
+            return len(buf) - 1
+
+        self.ioctl.side_effect = transfer
+        with (mock.patch.object(rc.Arvo, "open", return_value=dev),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err):
+            code = rc.main(["arvo", "bind", "1", "key:a"])
+        self.assertEqual(code, 1)
+        self.assertIn("expected 24 bytes, got 23", err.getvalue())
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
+
+    def test_arvo_show_does_not_hide_a_short_read_as_offline(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:000030D4\n")
+        dev = self.open_device(rc.Arvo, str(self.path))
+        self.ioctl.return_value = 1
+        with mock.patch.object(rc.Arvo, "open", return_value=dev), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = rc.main(["arvo", "show"])
+        self.assertEqual(code, 1)
+        self.assertIn("expected 2 bytes, got 1", err.getvalue())
+
+    def test_feature_counts_include_report_id_and_large_macros(self):
+        self.uevent.write_text("HID_ID=0003:00001E7D:00002E7C\n")
+        dev = self.open_device(rc.Nyth, str(self.path))
+        self.ioctl.return_value = rc.SZ_MACRO_REPORT
+        report = bytes([rc.R_MACRO]).ljust(rc.SZ_MACRO_REPORT, b"\0")
+        self.assertEqual(dev.get(rc.R_MACRO, len(report)), report)
+        dev.set(report)
+        for count in (0, 60, 124):
+            with self.subTest(count=count):
+                self.ioctl.return_value = count
+                with self.assertRaisesRegex(rc.RoccatError, rf"0x07.*123 bytes.*{count}"):
+                    dev.get(rc.R_BUTTONS, 123)
+                with self.assertRaisesRegex(rc.RoccatError, rf"0x07.*123 bytes.*{count}"):
+                    dev.set(DEFAULT_BUTTONS)
+
+
 class SharedTests(unittest.TestCase):
     def test_find_devices_from_fake_sysfs(self):
         with tempfile.TemporaryDirectory() as root:
