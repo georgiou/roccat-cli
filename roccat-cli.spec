@@ -24,7 +24,8 @@ It talks to the devices through hidraw feature reports and needs no kernel
 module and no daemon. roccat-nyth and roccat-arvo are symlinks to roccat.
 A udev rule gives the user logged in at the seat access to the devices.
 
-The device protocols are taken from roccat-tools.
+The device protocol implementations are based on Stefan Achatz's work on
+roccat-tools.
 
 
 %prep

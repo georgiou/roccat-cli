@@ -216,6 +216,14 @@ make rpm        # binary RPM in ./noarch/
 
 The tests run both devices' commands against simulated hardware, including rejected writes, writes that don't stick and malformed input. The version number lives in `roccat` (`VERSION`), `roccat-cli.spec` and the pages in `man/`. The tests fail if the three disagree, or if a command or option is missing from its man page.
 
+## Acknowledgements
+
+Thank you to **Stefan Achatz** for making roccat-cli possible through his work on `roccat-tools`.
+The Python implementation draws on [`libroccatnyth`](https://github.com/SOwOphie/roccat-tools/tree/master/nyth/libroccatnyth) and [`libroccatarvo`](https://github.com/SOwOphie/roccat-tools/tree/master/arvo/libroccatarvo) for the HID report layouts, select/check handshake, wait times, checksum, key tables and write order. The tests also use the Nyth factory defaults from `nyth_profile_settings.c` and `nyth_profile_buttons.c`.
+
 ## Licence
 
-GPL-2.0-or-later; see `LICENSE`. The device protocols (report layouts, select/check handshake, wait times, checksum, key tables and write order) are derived from roccat-tools' `libroccatnyth` and `libroccatarvo` by Stefan Achatz, which are GPL-2.0-or-later. They were read from the [SOwOphie/roccat-tools](https://github.com/SOwOphie/roccat-tools) mirror.
+- roccat-cli: Copyright © 2026 Kostas Georgiou.
+- Material adapted from [roccat-tools](https://github.com/SOwOphie/roccat-tools) (mirror): Copyright © Stefan Achatz.
+
+Both are distributed under the GNU General Public License, version 2 or later (`GPL-2.0-or-later`), without warranty. See [LICENSE](LICENSE) for the full terms.

@@ -1,15 +1,32 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# roccat-cli: the device protocols (report layouts, key tables, timings) are derived from
-# roccat-tools, Copyright (C) Stefan Achatz, licensed GPL-2.0-or-later. See LICENSE.
+# roccat-cli, Copyright (C) 2026 Kostas Georgiou
+# The Python protocol implementation adapts report layouts, key tables and
+# timings from roccat-tools, Copyright (C) Stefan Achatz.
+# Modified 2026-12-20 by Kostas Georgiou: added HID reply validation and
+# per-keyboard Arvo state. See LICENSE for the full licence.
+#
+# Upstream notice for the adapted material:
+# roccat-tools is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 2 of the License, or
+# (at your option) any later version.
+#
+# roccat-tools is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with roccat-tools. If not, see <http://www.gnu.org/licenses/>.
 """roccat - configure a Roccat Nyth mouse and Arvo keyboard from the command line.
 
     roccat nyth COMMAND ...     (or via a symlink named roccat-nyth)
     roccat arvo COMMAND ...     (or via a symlink named roccat-arvo)
 
 Talks to the devices through /dev/hidraw* feature reports, following the protocol
-in roccat-tools (libroccatnyth, libroccatarvo; Stefan Achatz, GPL-2.0).
+in roccat-tools (libroccatnyth, libroccatarvo; Stefan Achatz, GPL-2.0-or-later).
 Python 3.11+ standard library only.
 """
 

@@ -1,4 +1,4 @@
-.TH ROCCAT 1 "2026-11-14" "roccat-cli 2.1.1" "User Commands"
+.TH ROCCAT 1 "2026-12-20" "roccat-cli 2.1.1" "User Commands"
 .SH NAME
 roccat \- configure Roccat Nyth mice and Arvo keyboards
 .SH SYNOPSIS
@@ -128,13 +128,22 @@ roccat nyth \-v show \-p 1
 roccat arvo \-d /dev/hidraw5 info
 .EE
 .SH NOTES
-The device protocols are taken from roccat\-tools.
 The program is tested against simulated devices, not on every firmware version:
 use
 .B \-n
 first and keep a backup.
 .PP
 Other Roccat devices are not supported.
+.SH AUTHORS
+Kostas Georgiou wrote
+.BR roccat\-cli .
+The Nyth and Arvo protocol implementations are based on Stefan Achatz's work
+on
+.B libroccatnyth
+and
+.B libroccatarvo
+in
+.BR roccat\-tools .
 .SH SEE ALSO
 .BR roccat\-nyth (1),
 .BR roccat\-arvo (1),
