@@ -1,0 +1,1506 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# roccat-cli: the device protocols (report layouts, key tables, timings) are derived from
+# roccat-tools, Copyright (C) Stefan Achatz, licensed GPL-2.0-or-later. See LICENSE.
+"""roccat - configure a Roccat Nyth mouse and Arvo keyboard from the command line.
+
+    roccat nyth COMMAND ...     (or via a symlink named roccat-nyth)
+    roccat arvo COMMAND ...     (or via a symlink named roccat-arvo)
+
+Talks to the devices through /dev/hidraw* feature reports, following the protocol
+in roccat-tools (libroccatnyth, libroccatarvo; Stefan Achatz, GPL-2.0).
+Python 3.11+ standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import dataclasses
+import datetime
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import tomllib
+
+VERSION = "2.1.1"
+VENDOR_ID = 0x1E7D
+PROFILES = range(1, 6)  # both devices have 5 profiles, numbered 1-5 everywhere here
+
+
+class RoccatError(Exception):
+    pass
+
+
+def need(cond, msg: str) -> None:
+    if not cond:
+        raise RoccatError(msg)
+
+
+def table(v, what: str) -> dict:
+    need(isinstance(v, dict), f"{what} must be a table")
+    return v
+
+
+def ints(text: str, what: str) -> list[int]:
+    try:
+        return [int(x) for x in text.split(",")]
+    except ValueError:
+        raise RoccatError(f"{what} must be whole numbers, got '{text}'")
+
+
+def checked(fn, where: str, *args):
+    """Run fn(*args); errors, including stray type errors from malformed config, name `where`."""
+    try:
+        return fn(*args)
+    except RoccatError as e:
+        raise RoccatError(f"{where}{e}")
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError) as e:
+        raise RoccatError(f"{where}malformed value ({e})")
+
+
+def saved_profiles(data: dict) -> dict[int, dict]:
+    """Validate the profile map shared by Nyth backups and Arvo state files."""
+    version = data.get("format", 1)
+    need(type(version) is int and version == 1, "unsupported file format")
+    profiles = data.get("profiles")
+    need(isinstance(profiles, dict) and profiles, "missing profiles")
+    need(profiles.keys() <= {str(n) for n in PROFILES}, "profile numbers must be 1-5")
+    return {int(n): table(p, f"profile {n}") for n, p in profiles.items()}
+
+
+def write_json(path: str, data: dict) -> None:
+    """Write via a temporary file, so an interrupted write never leaves a truncated file."""
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, indent=1)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+# ==========================================================================
+# Shared: key names (HID keyboard usage page 0x07)
+# ==========================================================================
+
+KEY_CODE: dict[str, int] = {}
+KEY_NAME: dict[int, str] = {}
+
+
+def _key(name: str, code: int, *aliases: str) -> None:
+    KEY_NAME.setdefault(code, name)
+    for n in (name, *aliases):
+        KEY_CODE[n] = code
+
+
+for _i, _c in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    _key(_c, 0x04 + _i)
+for _i, _c in enumerate("1234567890"):
+    _key(_c, 0x1E + _i)
+for _i in range(12):
+    _key(f"f{_i + 1}", 0x3A + _i)
+    _key(f"f{_i + 13}", 0x68 + _i)
+for _i in range(9):
+    _key(f"kp{_i + 1}", 0x59 + _i)
+for _name, _code, *_al in [
+    ("enter", 0x28, "return"), ("esc", 0x29, "escape"), ("backspace", 0x2A), ("tab", 0x2B),
+    ("space", 0x2C), ("minus", 0x2D), ("equal", 0x2E), ("leftbrace", 0x2F),
+    ("rightbrace", 0x30), ("backslash", 0x31), ("hash", 0x32), ("semicolon", 0x33),
+    ("apostrophe", 0x34), ("grave", 0x35), ("comma", 0x36), ("dot", 0x37, "period"),
+    ("slash", 0x38), ("capslock", 0x39), ("sysrq", 0x46, "printscreen"),
+    ("scrolllock", 0x47), ("pause", 0x48), ("insert", 0x49, "ins"), ("home", 0x4A),
+    ("pageup", 0x4B, "pgup"), ("delete", 0x4C, "del"), ("end", 0x4D),
+    ("pagedown", 0x4E, "pgdn"), ("right", 0x4F), ("left", 0x50), ("down", 0x51), ("up", 0x52),
+    ("numlock", 0x53), ("kpslash", 0x54), ("kpasterisk", 0x55), ("kpminus", 0x56),
+    ("kpplus", 0x57), ("kpenter", 0x58), ("kp0", 0x62), ("kpdot", 0x63), ("102nd", 0x64),
+    ("menu", 0x65, "compose"), ("power", 0x66), ("kpequal", 0x67),
+    ("mute", 0x7F), ("volumeup", 0x80), ("volumedown", 0x81),
+    ("leftctrl", 0xE0, "ctrl", "lctrl"), ("leftshift", 0xE1, "shift", "lshift"),
+    ("leftalt", 0xE2, "alt", "lalt"), ("leftmeta", 0xE3, "win", "super", "meta", "lmeta"),
+    ("rightctrl", 0xE4, "rctrl"), ("rightshift", 0xE5, "rshift"),
+    ("rightalt", 0xE6, "altgr", "ralt"), ("rightmeta", 0xE7, "rmeta"),
+]:
+    _key(_name, _code, *_al)
+
+MOD_ALIASES = {"control": "ctrl", "super": "win", "meta": "win", "cmd": "win"}
+
+
+def key_code(name: str, tool: str) -> int:
+    n = name.strip().lower()
+    if n in KEY_CODE:
+        return KEY_CODE[n]
+    need(re.fullmatch(r"0x[0-9a-f]{1,2}", n), f"unknown key '{name}' (see 'roccat {tool} keys')")
+    return int(n, 16)
+
+
+def key_name(code: int) -> str:
+    return KEY_NAME.get(code, f"0x{code:02x}")
+
+
+def split_shortcut(action: str, allowed: list[str], keyfn) -> tuple[set[str], int]:
+    """'key:ctrl+shift+t' -> ({'ctrl', 'shift'}, usage id of t)."""
+    parts = [p for p in action.strip().lower()[4:].split("+") if p]
+    need(parts, f"empty shortcut '{action}'")
+    mods = {MOD_ALIASES.get(p, p) for p in parts[:-1]}
+    for m in mods:
+        need(m in allowed, f"unknown modifier '{m}' in '{action}' (use {', '.join(allowed)})")
+    return mods, keyfn(parts[-1])
+
+
+def cmd_keys(args) -> int:
+    ok = [n for c, n in sorted(KEY_NAME.items()) if args.tool.key_ok(c)]
+    print("Key names for key:... and macro steps (HID usage IDs):")
+    line = " "
+    for name in ok:
+        if len(line) + len(name) > 77:
+            print(line)
+            line = " "
+        line += " " + name
+    print(line)
+    print("Aliases: return escape period ins del pgup pgdn compose printscreen ctrl shift alt\n"
+          "win super meta altgr; 0xNN usage codes also work.")
+    return 0
+
+
+# ==========================================================================
+# Shared: hidraw
+# ==========================================================================
+
+def _ioc(nr: int, size: int) -> int:
+    return (3 << 30) | (size << 16) | (ord("H") << 8) | nr  # _IOC(_IOC_READ|_IOC_WRITE, 'H', nr, size)
+
+
+def find_devices(products: dict[int, str], sysfs: str = "/sys/class/hidraw") -> list[dict]:
+    """Matching hidraw nodes, with their USB interface number (-1 if unknown)."""
+    found = []
+    for node in sorted(glob.glob(os.path.join(sysfs, "hidraw*")),
+                       key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)):
+        try:
+            with open(os.path.join(node, "device", "uevent")) as f:
+                m = re.search(r"^HID_ID=\w+:(\w+):(\w+)$", f.read(), re.M)
+        except OSError:
+            continue
+        if not m or int(m[1], 16) != VENDOR_ID or int(m[2], 16) not in products:
+            continue
+        try:
+            intf_dir = os.path.dirname(os.path.realpath(os.path.join(node, "device")))
+            with open(os.path.join(intf_dir, "bInterfaceNumber")) as f:
+                intf = int(f.read(), 16)
+        except (OSError, ValueError):
+            intf = -1
+        found.append({"path": "/dev/" + os.path.basename(node), "interface": intf,
+                      "model": products[int(m[2], 16)]})
+    return found
+
+
+class Hidraw:
+    def __init__(self, path: str):
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        except PermissionError:
+            raise RoccatError(f"permission denied opening {path}; replug the device so the udev "
+                              "rule applies, or run with sudo (see the README)")
+        except OSError as e:
+            raise RoccatError(f"cannot open {path}: {e.strerror}")
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self.fd)
+            raise RoccatError(f"{path} is in use by another roccat process")
+
+    def get_feature(self, report_id: int, size: int) -> bytes:
+        buf = bytearray(size)
+        buf[0] = report_id
+        fcntl.ioctl(self.fd, _ioc(0x07, size), buf, True)  # HIDIOCGFEATURE
+        return bytes(buf)
+
+    def set_feature(self, data: bytes) -> None:
+        fcntl.ioctl(self.fd, _ioc(0x06, len(data)), bytearray(data), True)  # HIDIOCSFEATURE
+
+
+class Device:
+    """Feature-report access with tracing; subclasses add the device protocol."""
+    NAME = CMD = ""
+    PRODUCTS: dict[int, str] = {}
+    CONFIG_INTERFACE = 0
+    OTHER_INTERFACE = ""
+
+    def __init__(self, transport, trace: bool = False, sleep=None):
+        self.t, self.trace, self.sleep = transport, trace, sleep or time.sleep
+
+    def get(self, rid: int, size: int) -> bytes:
+        try:
+            data = self.t.get_feature(rid, size)
+        except OSError as e:
+            raise RoccatError(f"reading report 0x{rid:02x} failed: {e.strerror or e}")
+        if self.trace:
+            print(f"IN  {data.hex(' ')}", file=sys.stderr)
+        return data
+
+    def set(self, data: bytes) -> None:
+        if self.trace:
+            print(f"OUT {data.hex(' ')}", file=sys.stderr)
+        try:
+            self.t.set_feature(data)
+        except OSError as e:
+            raise RoccatError(f"writing report 0x{data[0]:02x} failed: {e.strerror or e}")
+
+    @classmethod
+    def open(cls, args) -> "Device":
+        path = args.device
+        if not path:
+            devs = [d for d in find_devices(cls.PRODUCTS) if d["interface"] in (cls.CONFIG_INTERFACE, -1)]
+            need(devs, f"no Roccat {cls.NAME} found (is it plugged in? try 'roccat {cls.CMD} list')")
+            path = devs[0]["path"]
+        return cls(Hidraw(path), trace=args.verbose)
+
+    def firmware_str(self) -> str:
+        fw = self.firmware()
+        return f"{fw // 100}.{fw % 100:02d}"
+
+
+def cmd_list(args) -> int:
+    cls = args.tool
+    devs = find_devices(cls.PRODUCTS)
+    if not devs:
+        print(f"No Roccat {cls.NAME} found.")
+        return 1
+    for d in devs:
+        role = "config" if d["interface"] == cls.CONFIG_INTERFACE else cls.OTHER_INTERFACE
+        print(f"{d['path']}  {d['model']}  interface {d['interface']} ({role})")
+    return 0
+
+
+# ==========================================================================
+# Shared: config files, profile lists, change previews
+# ==========================================================================
+
+def toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, str)):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        one_line = "[" + ", ".join(toml_value(x) for x in v) + "]"
+        if len(one_line) <= 80:
+            return one_line
+        return "[\n" + "".join(f"  {toml_value(x)},\n" for x in v) + "]"
+    raise TypeError(v)
+
+
+def toml_dump(d: dict, prefix: str = "") -> list[str]:
+    """Nested dicts become [tables]; everything else key = value."""
+    out = [f"{k} = {toml_value(v)}" for k, v in d.items() if not isinstance(v, dict)]
+    if prefix and out:
+        out.insert(0, f"[{prefix}]")
+    for k, v in d.items():
+        if isinstance(v, dict) and v:
+            out += [""] if out else []
+            out += toml_dump(v, f"{prefix}.{k}" if prefix else str(k))
+    return out
+
+
+def write_toml(args, header: list[str], profiles: dict) -> int:
+    text = "\n".join([*(f"# {h}" for h in header), f"# Edit and load with: roccat {args.tool.CMD} apply FILE",
+                      *toml_dump({"format": 1, "profiles": profiles})]) + "\n"
+    output = args.output
+    if output and output != "-":
+        with open(output, "w") as f:
+            f.write(text)
+        print(f"Wrote {output}", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def load_toml(path: str) -> dict[int, dict]:
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except (tomllib.TOMLDecodeError, OSError) as e:
+        raise RoccatError(f"{path}: {getattr(e, 'strerror', None) or e}")
+    need(isinstance(cfg.get("profiles"), dict), f"{path}: no [profiles.N] tables found")
+    for k, v in cfg["profiles"].items():
+        need(k.isdigit() and int(k) in PROFILES, f"{path}: profile '{k}' must be 1-5")
+        table(v, f"{path}: [profiles.{k}]")
+    return {int(k): v for k, v in cfg["profiles"].items()}
+
+
+def parse_profiles(s: str | None, default=None) -> list[int]:
+    """'all', '3', '1,3', '2-5' -> profile numbers. None -> default (all)."""
+    if s is None:
+        return list(PROFILES) if default is None else default
+    if s == "all":
+        return list(PROFILES)
+    out = []
+    for part in s.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        need(m, f"bad profile list '{s}' (use e.g. 3, 1,3, 2-5 or all)")
+        for n in range(int(m[1]), int(m[2] or m[1]) + 1):
+            need(n in PROFILES, f"profile {n} out of range 1-5")
+            if n not in out:
+                out.append(n)
+    return out
+
+
+def from_file(args, profiles: dict[int, dict]) -> list[int]:
+    only = parse_profiles(args.profile) if args.profile else None
+    targets = [n for n in sorted(profiles) if only is None or n in only]
+    need(targets, "nothing to apply for the selected profiles")
+    return targets
+
+
+def _flatten(d, prefix=""):
+    if isinstance(d, dict):
+        for k, v in d.items():
+            yield from _flatten(v, f"{prefix}{k}.")
+    else:
+        yield prefix[:-1], d
+
+
+def diff_dicts(old: dict, new: dict) -> list[str]:
+    a, b = dict(_flatten(old)), dict(_flatten(new))
+    natural = lambda k: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", k)]  # noqa: E731
+    lines = []
+    for k in sorted(a.keys() | b.keys(), key=natural):
+        va, vb = a.get(k), b.get(k)
+        if va == vb:
+            continue
+        if k.endswith(".steps"):  # Nyth macros can be long; show counts
+            lines.append(f"{k}: {len(va or [])} steps -> {len(vb or [])} steps")
+        else:
+            lines.append(f"{k}: {'-' if va is None else toml_value(va)} -> "
+                         f"{'-' if vb is None else toml_value(vb)}")
+    return lines
+
+
+def preview(changes: dict[int, list[str]], dry_run: bool) -> bool:
+    """Print per-profile changes; True if there is something to write."""
+    if not changes:
+        print("No changes.")
+        return False
+    for n, lines in changes.items():
+        print(f"Profile {n}:")
+        print("".join(f"  {line}\n" for line in lines), end="")
+    if dry_run:
+        print("Dry run: nothing written.")
+    return not dry_run
+
+
+def state_dir(tool: str) -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, f"roccat-{tool}")
+
+
+def now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+# ==========================================================================
+# Nyth mouse (libroccatnyth)
+# ==========================================================================
+
+R_CONTROL, R_PROFILE, R_SETTINGS, R_BUTTONS, R_MACRO, R_INFO, R_BUTTON_SET, R_DEVICE_STATE = \
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0E
+SZ_SETTINGS, SZ_BUTTONS, SZ_BUTTON_SET, SZ_MACRO_REPORT = 33, 123, 30, 1026
+BUTTON_NUM = 40
+MACRO_KEYSTROKES = 480
+MACRO_SIZE = 77 + 4 * MACRO_KEYSTROKES  # profile, button, loop, set[40], name[32], count, strokes
+MACRO_PART1 = 1024                      # macros travel in two reports
+MACRO_PART2 = MACRO_SIZE - MACRO_PART1
+
+# Profile sections: attribute, report id, size, read request, compare end (settings end in a checksum)
+SECTIONS = [("settings", R_SETTINGS, SZ_SETTINGS, 0x80, -2), ("buttons", R_BUTTONS, SZ_BUTTONS, 0x90, None),
+            ("button_set", R_BUTTON_SET, SZ_BUTTON_SET, 0xA0, None)]
+
+BUTTON_BASE = ["left", "right", "middle", "wheel-up", "wheel-down", "top", "fin-left",
+               "fin-right"] + [f"side{i}" for i in range(1, 13)]
+BUTTON_NAMES = BUTTON_BASE + ["shift-" + n for n in BUTTON_BASE]
+
+TYPE_SHORTCUT, TYPE_MACRO = 0x05, 0x30
+NYTH_TYPES = {
+    0x00: "disabled", 0x01: "click", 0x02: "menu", 0x03: "universal-scrolling",
+    0x04: "double-click", 0x07: "browser-forward", 0x08: "browser-backward", 0x09: "tilt-left",
+    0x0A: "tilt-right", 0x0D: "scroll-up", 0x0E: "scroll-down", 0x0F: "open-application",
+    0x10: "profile-cycle", 0x11: "profile-up", 0x12: "profile-down", 0x14: "cpi-cycle",
+    0x15: "cpi-up", 0x16: "cpi-down", 0x17: "sensitivity-cycle", 0x18: "sensitivity-up",
+    0x19: "sensitivity-down", 0x1B: "open-driver", 0x21: "prev-track", 0x22: "next-track",
+    0x23: "play-pause", 0x24: "stop", 0x25: "mute", 0x26: "volume-down", 0x27: "volume-up",
+    0x30: "macro", 0x31: "timer", 0x32: "timer-stop", 0x41: "easyshift",
+    0x42: "easywheel-sensitivity", 0x43: "easywheel-profile", 0x44: "easywheel-cpi",
+    0x45: "easywheel-volume", 0x46: "easywheel-alt-tab", 0x47: "easywheel-aero-flip-3d",
+    0x51: "easyshift-other", 0x52: "easyshift-lock-other", 0x53: "easyshift-all",
+    0x62: "home", 0x63: "end", 0x7E: "browser", 0x7F: "browser-favorites",
+    0x80: "browser-search", 0x81: "browser-home", 0x82: "browser-stop", 0x83: "browser-refresh",
+    0x84: "browser-new-tab", 0x85: "browser-new-window", 0x86: "open-computer",
+    0x87: "calculator", 0x88: "email", 0x89: "open-document", 0x8A: "open-folder",
+    0x8B: "open-website", 0x8C: "mute-microphone", 0x8D: "folder-desktop",
+    0x8E: "folder-favorites", 0x8F: "folder-fonts", 0x90: "folder-documents",
+    0x91: "folder-downloads", 0x92: "folder-music", 0x93: "folder-pictures",
+    0x94: "folder-network", 0x95: "folder-printers", 0x96: "folder-system",
+    0xA7: "hibernate", 0xA8: "reboot", 0xA9: "lock", 0xAA: "logoff",
+    0xBC: "shutdown", 0xBD: "sleep", 0xBE: "wake",
+}
+NYTH_TYPES.update({0x33 + i: f"easyaim-{i + 1}" for i in range(5)})
+NYTH_TYPES.update({0x71 + i: f"sensitivity{n:+d}" if n else "sensitivity0"
+                   for i, n in enumerate(range(-5, 6))})
+NYTH_TYPES.update({0xBF + i: f"profile-{i + 1}" for i in range(5)})
+NYTH_TYPES.update({0xAB + i: "windows-" + n for i, n in enumerate(
+    "control-panel system-panel task-manager screen-settings screensaver themes date-time "
+    "network-settings admin-panel firewall regedit event-monitor performance-monitor "
+    "sound-settings internet-settings directx-diag command-line".split())})
+TYPE_CODE = {n: c for c, n in NYTH_TYPES.items()}
+HOST_ONLY = {0x0F, 0x1B, 0x31, 0x32, *range(0x89, 0x97), *range(0xAB, 0xBC)}
+
+NYTH_MODS = {"shift": 1 << 1, "ctrl": 1 << 2, "alt": 1 << 3, "win": 1 << 4}  # roccat_button.h
+NYTH_MOD_ORDER = ["ctrl", "shift", "alt", "win"]
+
+POLLING = {0: 125, 1: 250, 2: 500, 3: 1000}
+COLOR_EFFECTS = {0: "off", 1: "simultaneously", 2: "up", 3: "down"}
+LIGHT_EFFECTS = {0: "off", 1: "fully-lighted", 2: "blinking", 3: "breathing", 4: "heartbeat"}
+LIGHTS = {"logo": 4, "bottom": 5}  # zone -> "custom colour" bit in lights_enabled
+LIGHTS_ON = 0x03
+
+
+def checksum_settings(raw: bytes) -> bytes:
+    b = bytearray(raw)
+    b[-2:] = (sum(b[:-2]) & 0xFFFF).to_bytes(2, "little")
+    return bytes(b)
+
+
+class Nyth(Device):
+    NAME, CMD = "Nyth", "nyth"
+    PRODUCTS = {0x2E7C: "Nyth Black", 0x2E7D: "Nyth White"}
+    OTHER_INTERFACE = "keyboard"
+    key_ok = staticmethod(lambda code: True)
+
+    def check(self) -> None:
+        """Poll the control report until the device has processed the last write."""
+        self.sleep(0.150)
+        wait = 0.200
+        for _ in range(25):
+            status = self.get(R_CONTROL, 3)[1]
+            if status == 1:
+                return
+            need(status == 3, {2: "device reported invalid status (rejected data)"}.get(
+                status, f"device reported critical status {status}"))
+            self.sleep(wait)
+            wait += 0.200
+        raise RoccatError("device stayed busy")
+
+    def write(self, data: bytes) -> None:
+        self.set(data)
+        self.check()
+
+    def select(self, n: int, request: int, data_index: int = 0) -> None:
+        self.write(bytes([R_CONTROL, data_index | (n - 1), request]))
+
+    def read(self, n: int, request: int, rid: int, size: int) -> bytes:
+        self.select(n, request)
+        raw = self.get(rid, size)
+        need(raw[0] == rid and raw[1] == size,
+             f"unexpected reply to report 0x{rid:02x}; is this the Nyth's configuration interface?")
+        return raw
+
+    def put(self, n: int, rid: int, raw: bytes) -> None:
+        b = bytearray(raw)
+        b[:3] = bytes([rid, len(b), n - 1])
+        self.write(checksum_settings(b) if rid == R_SETTINGS else bytes(b))
+
+    def read_macro(self, n: int, button: int) -> bytes:
+        parts = []
+        for index in (0x10, 0x20):
+            self.select(n, button, index)
+            parts.append(self.get(R_MACRO, SZ_MACRO_REPORT)[2:])
+        return parts[0] + parts[1][:MACRO_PART2]
+
+    def write_macro(self, n: int, button: int, raw: bytes) -> None:
+        m = bytes([n - 1, button]) + raw[2:]
+        self.write(bytes([R_MACRO, 1]) + m[:MACRO_PART1])
+        self.write(bytes([R_MACRO, 2]) + m[MACRO_PART1:].ljust(SZ_MACRO_REPORT - 2, b"\0"))
+
+    def firmware(self) -> int:
+        return self.get(R_INFO, 6)[2]
+
+    def active_profile(self) -> int:
+        return self.get(R_PROFILE, 4)[2] + 1
+
+    def activate(self, n: int) -> None:
+        count = self.get(R_PROFILE, 4)[3]
+        self.write(bytes([R_PROFILE, 4, n - 1, count]))
+
+    def reset(self) -> None:
+        self.write(bytes([R_INFO, 6, 0x01, 0, 0, 0]))
+
+
+@dataclasses.dataclass
+class NythProfile:
+    """Raw reports for one profile; macros keyed by button index."""
+    settings: bytes
+    buttons: bytes
+    button_set: bytes
+    macros: dict[int, bytes] = dataclasses.field(default_factory=dict)
+
+    def button(self, i: int) -> tuple[int, int, int]:
+        return tuple(self.buttons[3 + 3 * i:6 + 3 * i])
+
+    def macro_buttons(self) -> list[int]:
+        return [i for i in range(BUTTON_NUM) if self.buttons[3 + 3 * i] == TYPE_MACRO]
+
+    @classmethod
+    def read(cls, dev: Nyth, n: int) -> "NythProfile":
+        p = cls(*(dev.read(n, req, rid, size) for _, rid, size, req, _ in SECTIONS))
+        p.macros = {i: dev.read_macro(n, i) for i in p.macro_buttons()}
+        return p
+
+    def differences(self, old: "NythProfile") -> list[str]:
+        """Names of the sections and macros that differ from old (ignoring headers and checksum)."""
+        out = [attr for attr, _, _, _, end in SECTIONS if getattr(self, attr)[3:end] != getattr(old, attr)[3:end]]
+        return out + [i for i in self.macro_buttons() if self.macros[i][2:] != old.macros.get(i, b"")[2:]]
+
+    def write(self, dev: Nyth, n: int, old: "NythProfile") -> list[str]:
+        """Write what differs from old, in roccat-tools' order."""
+        done = []
+        for what in self.differences(old):
+            if isinstance(what, int):
+                dev.write_macro(n, what, self.macros[what])
+                done.append(f"macro {BUTTON_NAMES[what]}")
+            else:
+                dev.put(n, {a: rid for a, rid, *_ in SECTIONS}[what], getattr(self, what))
+                done.append(what.replace("button_set", "side panel"))
+        return done
+
+    def to_json(self) -> dict:
+        return {"settings": self.settings.hex(), "buttons": self.buttons.hex(),
+                "button_set": self.button_set.hex(),
+                "macros": {BUTTON_NAMES[i]: m.hex() for i, m in sorted(self.macros.items())}}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "NythProfile":
+        p = cls(*(bytes.fromhex(d[k]) for k in ("settings", "buttons", "button_set")),
+                {button_index(k): bytes.fromhex(v) for k, v in d.get("macros", {}).items()})
+        need((len(p.settings), len(p.buttons), len(p.button_set)) == (SZ_SETTINGS, SZ_BUTTONS, SZ_BUTTON_SET)
+             and all(len(m) == MACRO_SIZE for m in p.macros.values()), "backup has wrong report sizes")
+        bound = p.macro_buttons()
+        for i in bound:
+            need(i in p.macros, f"missing macro data for {BUTTON_NAMES[i]}")
+        for i in p.macros:
+            need(i in bound, f"{BUTTON_NAMES[i]} has macro data but is not bound to a macro")
+        return p
+
+    # --- decoding -------------------------------------------------------
+    def decode(self) -> dict:
+        s = self.settings
+        lights = {"enabled": bool(s[19] & LIGHTS_ON), "color_effect": COLOR_EFFECTS.get(s[20], s[20]),
+                  "effect": LIGHT_EFFECTS.get(s[21], s[21]), "speed": s[22]}
+        for i, (zone, bit) in enumerate(LIGHTS.items()):
+            o = 23 + 4 * i
+            lights[zone] = {"palette": s[o], "rgb": s[o + 1:o + 4].hex(), "custom": bool(s[19] >> bit & 1)}
+        return {
+            "polling_rate": POLLING.get(s[18], s[18]),
+            "cpi": {"levels": [int.from_bytes(s[7 + 2 * i:9 + 2 * i], "little") for i in range(5)],
+                    "enabled": [bool(s[6] >> i & 1) for i in range(5)], "active": s[17] + 1},
+            "sensitivity": {"advanced": bool(s[3]), "x": s[4] - 6, "y": s[5] - 6},
+            "lights": lights,
+            "side_panel": {"name": cstr(self.button_set[3:27]),
+                           "singles": int.from_bytes(self.button_set[27:29], "little"),
+                           "doubles": self.button_set[29]},
+            "buttons": {BUTTON_NAMES[i]: nyth_action_str(*self.button(i)) for i in range(BUTTON_NUM)},
+            "macros": {BUTTON_NAMES[i]: decode_macro(self.macros[i]) for i in self.macro_buttons()
+                       if i in self.macros},
+        }
+
+    # --- encoding (cfg is one [profiles.N] table) ------------------------
+    def apply(self, cfg: dict, where: str = "") -> "NythProfile":
+        return checked(self._apply, where, cfg)
+
+    def _apply(self, cfg: dict) -> "NythProfile":
+        for k in cfg:
+            need(k in ("polling_rate", "cpi", "sensitivity", "lights", "side_panel", "buttons", "macros"),
+                 f"unknown key '{k}'")
+            need(k == "polling_rate" or isinstance(cfg[k], dict), f"{k} must be a table")
+        new = copy.deepcopy(self)
+        new.settings = encode_settings(new.settings, cfg)
+        sp = cfg.get("side_panel", {})
+        b = bytearray(new.button_set)
+        for k, v in sp.items():
+            need(k in ("name", "singles", "doubles"), f"unknown side_panel key '{k}'")
+        if "name" in sp:
+            put_cstr(b, 3, 24, sp["name"], "side panel name")
+        for key, off, size in (("singles", 27, 2), ("doubles", 29, 1)):
+            if key in sp:
+                need(isinstance(sp[key], int) and 0 <= sp[key] < 1 << 8 * size,
+                     f"side_panel.{key} must be 0-{(1 << 8 * size) - 1}")
+                b[off:off + size] = sp[key].to_bytes(size, "little")
+        new.button_set = bytes(b)
+        b = bytearray(new.buttons)
+        for name, action in cfg.get("buttons", {}).items():
+            i = button_index(name)
+            b[3 + 3 * i:6 + 3 * i] = bytes(nyth_parse_action(action))
+        new.buttons = bytes(b)
+        for name, mcfg in cfg.get("macros", {}).items():
+            i = button_index(name)
+            new.macros[i] = checked(encode_macro, f"macro {name}: ", table(mcfg, f"macros.{name}"), new.macros.get(i))
+            need(new.button(i)[0] == TYPE_MACRO,
+                 f"macro defined for {name}, but {name} is bound to '{nyth_action_str(*new.button(i))}'; "
+                 f"set buttons.{name} = \"macro\"")
+        for i in new.macro_buttons():
+            need(i in new.macros, f"{BUTTON_NAMES[i]} is bound to 'macro' but no macro is defined "
+                                  f"(add [profiles.N.macros.{BUTTON_NAMES[i]}] with steps)")
+        return new
+
+
+def cstr(b: bytes) -> str:
+    return b.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def put_cstr(buf: bytearray, offset: int, length: int, s: str, what: str) -> None:
+    data = str(s).encode("utf-8")
+    need(len(data) < length, f"{what} '{s}' is too long (max {length - 1} bytes)")
+    buf[offset:offset + length] = data.ljust(length, b"\0")
+
+
+def button_index(name: str) -> int:
+    n = re.sub(r"^(shift-)?(?:side-|thumb)(\d+)$", r"\1side\2", name.strip().lower().replace("_", "-"))
+    need(n in BUTTON_NAMES, f"unknown button '{name}' (see 'roccat nyth buttons')")
+    return BUTTON_NAMES.index(n)
+
+
+def nyth_action_str(t: int, m: int, k: int) -> str:
+    if t == TYPE_SHORTCUT and not m & ~sum(NYTH_MODS.values()):
+        return "key:" + "+".join([n for n in NYTH_MOD_ORDER if m & NYTH_MODS[n]] + [key_name(k)])
+    if t in NYTH_TYPES and m == k == 0:
+        return NYTH_TYPES[t]
+    return f"raw:{t:02x}:{m:02x}:{k:02x}"
+
+
+def nyth_parse_action(s: str) -> tuple[int, int, int]:
+    need(isinstance(s, str), f"action {s!r} must be a string")
+    a = s.strip().lower()
+    if a.startswith("key:"):
+        mods, key = split_shortcut(a, list(NYTH_MODS), lambda k: key_code(k, "nyth"))
+        return TYPE_SHORTCUT, sum(NYTH_MODS[m] for m in mods), key
+    if m := re.fullmatch(r"raw:([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2})", a):
+        return tuple(int(x, 16) for x in m.groups())
+    need(a in TYPE_CODE, f"unknown action '{s}' (see 'roccat nyth actions')")
+    return TYPE_CODE[a], 0, 0
+
+
+def _enum(table: dict[int, str], value, what: str) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    rev = {v: k for k, v in table.items()}
+    need(str(value).lower() in rev, f"{what} must be one of {', '.join(rev)}")
+    return rev[str(value).lower()]
+
+
+def encode_settings(raw: bytes, cfg: dict) -> bytes:
+    b = bytearray(raw)
+    if "polling_rate" in cfg:
+        rev = {v: k for k, v in POLLING.items()}
+        need(cfg["polling_rate"] in rev, "polling_rate must be 125, 250, 500 or 1000")
+        b[18] = rev[cfg["polling_rate"]]
+    if "cpi" in cfg:
+        c = cfg["cpi"]
+        if "levels" in c:
+            levels = c["levels"]
+            need(isinstance(levels, list) and 1 <= len(levels) <= 5, "cpi.levels needs 1 to 5 values")
+            for i, v in enumerate(levels):
+                need(isinstance(v, int) and 200 <= v <= 12000 and v % 10 == 0,
+                     f"CPI {v} invalid: must be 200-12000 in steps of 10")
+                b[7 + 2 * i:9 + 2 * i] = v.to_bytes(2, "little")
+            if "enabled" not in c:  # fewer levels given: disable the rest
+                b[6] = (1 << len(levels)) - 1
+                b[17] = b[17] if b[17] < len(levels) else 0
+        if "enabled" in c:
+            need(isinstance(c["enabled"], list) and len(c["enabled"]) == 5, "cpi.enabled needs 5 booleans")
+            b[6] = sum(1 << i for i, e in enumerate(c["enabled"]) if e)
+        if "active" in c:
+            need(c["active"] in range(1, 6), "cpi.active must be 1-5")
+            b[17] = c["active"] - 1
+        need(b[6] & 0x1F, "at least one CPI level must be enabled")
+        need(b[6] >> b[17] & 1, f"active CPI level {b[17] + 1} is not enabled")
+    s = cfg.get("sensitivity", {})
+    if "advanced" in s:
+        b[3] = int(bool(s["advanced"]))
+    for axis, off in (("x", 4), ("y", 5)):
+        if axis in s:
+            need(s[axis] in range(-5, 6), f"sensitivity.{axis} must be -5..5")
+            b[off] = s[axis] + 6
+    lc = cfg.get("lights", {})
+    if "enabled" in lc:
+        b[19] = b[19] & ~LIGHTS_ON | (LIGHTS_ON if lc["enabled"] else 0)
+    if "color_effect" in lc:
+        b[20] = _enum(COLOR_EFFECTS, lc["color_effect"], "lights.color_effect")
+    if "effect" in lc:
+        b[21] = _enum(LIGHT_EFFECTS, lc["effect"], "lights.effect")
+    if "speed" in lc:
+        need(lc["speed"] in (1, 2, 3), "lights.speed must be 1-3")
+        b[22] = lc["speed"]
+    for i, (zone, bit) in enumerate(LIGHTS.items()):
+        z = lc.get(zone)
+        if not z:
+            continue
+        o = 23 + 4 * i
+        if isinstance(z, str):
+            z = {"rgb": z}
+        table(z, f"lights.{zone}")
+        custom = z.get("custom", "rgb" in z)  # an RGB colour implies custom; a palette entry doesn't
+        if "palette" in z:
+            need(z["palette"] in range(256), f"lights.{zone}.palette must be 0-255")
+            b[o] = z["palette"]
+        if "rgb" in z:
+            rgb = str(z["rgb"]).lower().lstrip("#")
+            need(re.fullmatch(r"[0-9a-f]{6}", rgb), f"colour '{z['rgb']}' must be RRGGBB hex")
+            b[o + 1:o + 4] = bytes.fromhex(rgb)
+        b[19] = b[19] | 1 << bit if custom else b[19] & ~(1 << bit)
+    return bytes(b)
+
+
+def decode_macro(raw: bytes) -> dict:
+    steps = []
+    for i in range(min(int.from_bytes(raw[75:77], "little"), MACRO_KEYSTROKES)):
+        o = 77 + 4 * i
+        key, action, period = raw[o], raw[o + 1], int.from_bytes(raw[o + 2:o + 4], "little")
+        verb = {1: "press", 2: "release"}.get(action, f"action{action}")
+        steps.append(f"{verb} {key_name(key)}" + (f" {period}" if period else ""))
+    return {"set": cstr(raw[3:43]), "name": cstr(raw[43:75]), "loop": raw[2], "steps": steps}
+
+
+def macro_strokes(steps: list[str]) -> list[tuple[int, int, int]]:
+    """Steps -> (key, 1 press / 2 release, delay after it in ms).
+
+    'press KEY [ms]', 'release KEY [ms]', 'tap KEY [ms]' (press, 10 ms, release, ms or 10),
+    'wait MS' (adds to the previous keystroke's delay)."""
+    out: list[tuple[int, int, int]] = []
+    for step in steps:
+        parts = str(step).split()
+        verb = parts[0].lower() if parts else ""
+        try:
+            ms = int(parts[-1].lower().removesuffix("ms")) if len(parts) == 3 or verb == "wait" else None
+        except ValueError:
+            raise RoccatError(f"bad delay in macro step '{step}'")
+        need(ms is None or 0 <= ms <= 0xFFFF, f"delay {ms} out of range 0-65535 ms")
+        if verb == "wait" and len(parts) == 2:
+            need(out, "'wait' cannot be the first macro step")
+            k, a, p = out[-1]
+            out[-1] = (k, a, min(p + ms, 0xFFFF))
+        elif verb in ("press", "down", "release", "up", "tap") and len(parts) in (2, 3):
+            key = key_code(parts[1], "nyth")
+            if verb == "tap":
+                out += [(key, 1, 10), (key, 2, 10 if ms is None else ms)]
+            else:
+                out.append((key, 1 if verb in ("press", "down") else 2, ms or 0))
+        else:
+            raise RoccatError(f"bad macro step '{step}' (use 'press KEY [ms]', 'release KEY [ms]', "
+                              "'tap KEY [ms]' or 'wait MS')")
+    need(out, "macro needs at least one keystroke")
+    need(len(out) <= MACRO_KEYSTROKES, f"macro has {len(out)} keystrokes; the Nyth holds {MACRO_KEYSTROKES}")
+    return out
+
+
+def encode_macro(cfg: dict, base: bytes | None = None) -> bytes:
+    """Build a macro from cfg, on top of an existing one if given."""
+    for k in cfg:
+        need(k in ("set", "name", "loop", "steps"), f"unknown macro key '{k}'")
+    need(base is not None or "steps" in cfg, "needs 'steps' (no macro is stored on that button yet)")
+    need(isinstance(cfg.get("steps", []), list), "steps must be a list of strings")
+    b = bytearray(base or bytes([0, 0, 1]) + b"roccat-nyth".ljust(MACRO_SIZE - 3, b"\0"))
+    if "set" in cfg:
+        put_cstr(b, 3, 40, cfg["set"], "macro set")
+    if "name" in cfg:
+        put_cstr(b, 43, 32, cfg["name"], "macro name")
+    if "loop" in cfg:
+        need(cfg["loop"] in range(1, 256), "macro loop must be 1-255")
+        b[2] = cfg["loop"]
+    if "steps" in cfg:
+        strokes = macro_strokes(list(cfg["steps"]))
+        b[75:] = len(strokes).to_bytes(2, "little") + b"".join(
+            bytes([k, a]) + p.to_bytes(2, "little") for k, a, p in strokes).ljust(MACRO_SIZE - 77, b"\0")
+    return bytes(b)
+
+
+# --- Nyth commands ---------------------------------------------------------
+
+def nyth_plan(args, dev: Nyth, desired, targets: list[int]) -> int:
+    """desired(n, current NythProfile) -> new NythProfile. Preview, back up, write changes."""
+    plan = {}
+    for n in targets:
+        cur = NythProfile.read(dev, n)
+        new = desired(n, cur)
+        plan[n] = (cur, new, diff_dicts(cur.decode(), new.decode()))
+    if not preview({n: c for n, (_, _, c) in plan.items() if c}, args.dry_run):
+        return 0
+    backup = None
+    if not args.no_backup:
+        backup = nyth_backup({n: cur for n, (cur, _, c) in plan.items() if c})
+        print(f"Backup: {backup}")
+    hint = f"; restore with: roccat nyth restore {backup}" if backup else ""
+    for n, (cur, new, changes) in plan.items():
+        if not changes:
+            continue
+        try:
+            written = new.write(dev, n, cur)
+        except RoccatError as e:
+            raise RoccatError(f"{e}\nprofile {n} may be partly written{hint}")
+        if args.no_verify:
+            print(f"Profile {n}: wrote {', '.join(written)}")
+            continue
+        differs = new.differences(NythProfile.read(dev, n))
+        need(not differs, f"profile {n}: the mouse did not store what was written "
+                          f"({', '.join(differs)}){hint}")
+        print(f"Profile {n}: wrote {', '.join(written)}; read back and verified")
+    return 0
+
+
+def nyth_backup(profiles: dict[int, NythProfile], firmware: int | None = None,
+                path: str | None = None) -> str:
+    if path is None:
+        os.makedirs(d := os.path.join(state_dir("nyth"), "backups"), exist_ok=True)
+        path = os.path.join(d, datetime.datetime.now().strftime("nyth-%Y%m%d-%H%M%S.json"))
+    write_json(path, {"tool": "roccat-nyth", "format": 1, "created": now(), "firmware": firmware,
+                      "profiles": {str(n): p.to_json() for n, p in sorted(profiles.items())}})
+    return path
+
+
+def nyth_info(args) -> int:
+    dev = Nyth.open(args)
+    print(f"Firmware:       {dev.firmware_str()}\nActive profile: {dev.active_profile()}")
+    return 0
+
+
+def nyth_profile(args) -> int:
+    dev = Nyth.open(args)
+    if args.number is None:
+        print(dev.active_profile())
+    else:
+        dev.activate(args.number)
+        print(f"Activated profile {args.number}")
+    return 0
+
+
+def nyth_show(args) -> int:
+    dev = Nyth.open(args)
+    for n in parse_profiles(args.profile):
+        d = NythProfile.read(dev, n).decode()
+        c, s, l = d["cpi"], d["sensitivity"], d["lights"]
+        levels = " ".join((f"[{v}]" if i + 1 == c["active"] else str(v))
+                          + ("" if c["enabled"][i] else "(off)") for i, v in enumerate(c["levels"]))
+        zone = lambda z: f"#{l[z]['rgb']}" if l[z]["custom"] else f"palette {l[z]['palette']}"  # noqa: E731
+        print(f"Profile {n}  ({d['side_panel']['name'] or 'unnamed side panel'})")
+        print(f"  CPI         {levels}")
+        print(f"  Polling     {d['polling_rate']} Hz    Sensitivity "
+              + (f"x {s['x']:+d} y {s['y']:+d}" if s["advanced"] else f"{s['x']:+d}"))
+        print(f"  Lights      {'on' if l['enabled'] else 'off'}, {l['effect']}, speed {l['speed']}, "
+              f"colour effect {l['color_effect']}; logo {zone('logo')}, bottom {zone('bottom')}")
+        print("  Buttons")
+        for b in BUTTON_BASE:
+            print(f"    {b:<11} {d['buttons'][b]:<26} shift: {d['buttons']['shift-' + b]}")
+        for b, m in d["macros"].items():
+            print(f"  Macro {b}: {m['name'] or '(unnamed)'}, {len(m['steps'])} keystrokes, loop {m['loop']}")
+        print()
+    return 0
+
+
+def nyth_dump(args) -> int:
+    dev = Nyth.open(args)
+    profiles = {str(n): NythProfile.read(dev, n).decode() for n in parse_profiles(args.profile)}
+    return write_toml(args, [f"Roccat Nyth, firmware {dev.firmware_str()}, dumped {datetime.date.today()} "
+                             f"by roccat {VERSION}"], profiles)
+
+
+def nyth_apply(args) -> int:
+    cfg = load_toml(args.file)
+    targets = from_file(args, cfg)
+    return nyth_plan(args, Nyth.open(args), lambda n, cur: cur.apply(cfg[n], f"profile {n}: "), targets)
+
+
+def nyth_set(args) -> int:
+    cfg: dict = {}
+    if args.cpi is not None:
+        cfg.setdefault("cpi", {})["levels"] = ints(args.cpi, "--cpi")
+    if args.cpi_active is not None:
+        cfg.setdefault("cpi", {})["active"] = args.cpi_active
+    if args.polling:
+        cfg["polling_rate"] = args.polling
+    if args.sensitivity is not None:
+        xy = ints(args.sensitivity, "--sensitivity")
+        need(len(xy) in (1, 2), "--sensitivity takes X or X,Y")
+        cfg["sensitivity"] = {"x": xy[0], "advanced": len(xy) > 1, **({"y": xy[1]} if len(xy) > 1 else {})}
+    lights = {k: v for k, v in (("effect", args.effect), ("color_effect", args.color_effect),
+                                ("speed", args.speed)) if v}
+    if args.lights:
+        lights["enabled"] = args.lights == "on"
+    for zone in LIGHTS:
+        v = getattr(args, zone) or args.color
+        if v:
+            palette = v.lower().startswith("palette:")
+            lights[zone] = {"palette": ints(v[8:], f"--{zone} palette:N")[0]} if palette else {"rgb": v}
+    if lights:
+        cfg["lights"] = lights
+    if args.name is not None:
+        cfg["side_panel"] = {"name": args.name}
+    need(cfg, "nothing to set (see 'roccat nyth set --help')")
+    targets = parse_profiles(args.profile)
+    return nyth_plan(args, Nyth.open(args), lambda n, cur: cur.apply(cfg, f"profile {n}: "), targets)
+
+
+def nyth_bind(args) -> int:
+    need(len(args.bindings) % 2 == 0, "bindings come in pairs: BUTTON ACTION [BUTTON ACTION ...]")
+    cfg: dict = {"buttons": dict(zip(args.bindings[::2], args.bindings[1::2]))}
+    for b, a in cfg["buttons"].items():
+        button_index(b)
+        nyth_parse_action(a)
+    if args.step:
+        macro = [b for b, a in cfg["buttons"].items() if a.lower() == "macro"]
+        need(len(macro) == 1, "--step needs exactly one button bound to 'macro'")
+        cfg["macros"] = {macro[0]: {"steps": args.step, "loop": args.loop,
+                                    **({"name": args.macro_name} if args.macro_name else {})}}
+    targets = parse_profiles(args.profile)
+    return nyth_plan(args, Nyth.open(args), lambda n, cur: cur.apply(cfg, f"profile {n}: "), targets)
+
+
+def nyth_copy(args) -> int:
+    dev = Nyth.open(args)
+    src = NythProfile.read(dev, args.src)
+    targets = [n for n in parse_profiles(args.dst) if n != args.src]
+    return nyth_plan(args, dev, lambda n, cur: copy.deepcopy(src), targets)
+
+
+def nyth_backup_cmd(args) -> int:
+    dev = Nyth.open(args)
+    path = nyth_backup({n: NythProfile.read(dev, n) for n in PROFILES}, dev.firmware(), args.output)
+    print(f"Backup of all 5 profiles written to {path}")
+    return 0
+
+
+def nyth_restore(args) -> int:
+    try:
+        with open(args.file) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise RoccatError(f"{args.file}: {e}")
+    need(isinstance(data, dict) and data.get("tool") == "roccat-nyth", f"{args.file}: not a roccat-nyth backup")
+    where = f"{args.file}: not a valid roccat-nyth backup: "
+    profiles = checked(saved_profiles, where, data)
+    saved = {n: checked(NythProfile.from_json, f"{where}profile {n}: ", p) for n, p in profiles.items()}
+    targets = from_file(args, saved)
+    return nyth_plan(args, Nyth.open(args), lambda n, cur: saved[n], targets)
+
+
+def nyth_reset(args) -> int:
+    if not args.yes:
+        need(sys.stdin.isatty(), "refusing to reset without --yes")
+        if input("Reset all 5 profiles to factory defaults? [y/N] ").strip().lower() != "y":
+            print("Aborted.")
+            return 1
+    dev = Nyth.open(args)
+    if not args.no_backup:
+        print(f"Backup: {nyth_backup({n: NythProfile.read(dev, n) for n in PROFILES}, dev.firmware())}")
+    dev.reset()
+    print("Reset to factory defaults.")
+    return 0
+
+
+def nyth_driver_state(args) -> int:
+    Nyth.open(args).write(bytes([R_DEVICE_STATE, 3, int(args.state == "on")]))
+    print(f"Driver state {args.state}.")
+    return 0
+
+
+def nyth_actions(args) -> int:
+    print("Button actions (bind BUTTON ACTION):\n"
+          "  key:[MOD+...]KEY   keyboard shortcut, e.g. key:ctrl+shift+t, key:f5\n"
+          "  macro             on-device macro (define steps in TOML or with bind --step)\n"
+          "  raw:TT:MM:KK      raw type/modifier/key bytes")
+    for code, name in sorted(NYTH_TYPES.items()):
+        if code != TYPE_MACRO:
+            note = "  (needs the Roccat host daemon; no effect on Linux)" if code in HOST_ONLY else ""
+            print(f"  {name:<26}{note}")
+    return 0
+
+
+def nyth_buttons(args) -> int:
+    print("Button names (prefix shift- for the EasyShift layer):\n  " + " ".join(BUTTON_BASE))
+    return 0
+
+
+# ==========================================================================
+# Arvo keyboard (libroccatarvo)
+# ==========================================================================
+# The keyboard stores the active profile, the game-mode flag, the game-mode key mask, and
+# per profile five macro buttons of up to 10 keystrokes. Buttons can't be read back, so
+# what roccat writes is kept in a state file, which is the record of what is on the keyboard.
+
+A_MODE_KEY, A_BUTTON, A_INFO, A_KEY_MASK, A_PROFILE = 0x03, 0x04, 0x05, 0x06, 0x07
+ARVO_KEYSTROKES = 10
+
+# HID usage ID -> Arvo key code (arvo_button.c); 0 = can't be sent
+HID_TO_ARVO = bytearray(256)
+HID_TO_ARVO[:0x70] = bytes.fromhex(
+    "0000000012611814103140428032333452628171909713219f51981a221b1615"
+    "1fa0177282848b8a5a932a11a87b735b233a003b4b9653546b769e70209a8f43"
+    "24647a884a6a8e99910f75777885866765684558575666a6354192362b7430af"
+    "836f471e004400000000000000000000")
+HID_TO_ARVO[0x82] = 0x87
+HID_TO_ARVO[0xE0:0xE8] = bytes.fromhex("7d394ca15d296ca3")
+
+# Shortcut modifiers in the order roccat-tools presses them
+ARVO_MODS = {"shift": 0xE1, "ctrl": 0xE0, "win": 0xE3, "alt": 0xE2}
+# Game-mode key mask bits; a set bit means that key is off in game mode
+MASK_KEYS = ["left-win", "right-win", "menu", "capslock", "tab"]
+MASK_ALIASES = {"lwin": "left-win", "leftwin": "left-win", "rwin": "right-win", "rightwin": "right-win",
+                "app": "menu", "application": "menu", "caps": "capslock", "caps-lock": "capslock"}
+DEFAULT_ARVO = {"name": "Default", "game_mode": True, "disabled_keys": ["tab"], "buttons": {}}
+
+
+class Arvo(Device):
+    NAME, CMD = "Arvo", "arvo"
+    PRODUCTS = {0x30D4: "Arvo"}
+    OTHER_INTERFACE = "events"
+    key_ok = staticmethod(lambda code: HID_TO_ARVO[code] != 0)
+
+    def firmware(self) -> int:
+        return self.get(A_INFO, 8)[4]
+
+    def active_profile(self) -> int:
+        return self.get(A_PROFILE, 2)[1]
+
+    def game_mode(self) -> bool:
+        return self.get(A_MODE_KEY, 2)[1] == 1
+
+    def key_mask(self) -> int:
+        return self.get(A_KEY_MASK, 2)[1]
+
+    def write_mode(self, prof: dict) -> None:
+        self.set(bytes([A_MODE_KEY, int(prof["game_mode"])]))
+        self.set(bytes([A_KEY_MASK, mask_from_keys(prof["disabled_keys"])]))
+
+    def write_button(self, n: int, button: int, strokes: list[tuple[int, int]]) -> None:
+        self.set(bytes([A_BUTTON, n, button]) + b"".join(
+            bytes([HID_TO_ARVO[k], a]) for k, a in strokes).ljust(21, b"\0"))
+
+    def activate(self, n: int, prof: dict) -> None:
+        """What roccat-tools' arvo_profile_activate does."""
+        self.set(bytes([A_PROFILE, n]))
+        self.write_mode(prof)
+
+
+def arvo_key(name: str) -> int:
+    code = key_code(name, "arvo")
+    need(HID_TO_ARVO[code], f"key '{name}' can't be sent by Arvo macro buttons")
+    return code
+
+
+def arvo_parse_action(action) -> list[tuple[int, int]]:
+    """'disabled', 'key:MODS+KEY', 'seq:STEP,STEP' or a list of steps -> [(usage, 1 press/0 release)]."""
+    if isinstance(action, list):
+        return arvo_steps(action)
+    need(isinstance(action, str), f"action {action!r} must be a string or a list of steps")
+    a = action.strip()
+    if a.lower() in ("disabled", "off", "none"):
+        return []
+    if a.lower().startswith("seq:"):
+        return arvo_steps([s for s in a[4:].split(",") if s.strip()])
+    need(a.lower().startswith("key:"),
+         f"unknown action '{action}' (use disabled, key:..., or a list of steps)")
+    mods, key = split_shortcut(a, list(ARVO_MODS), arvo_key)
+    keys = [code for m, code in ARVO_MODS.items() if m in mods] + [key]
+    return [(k, 1) for k in keys] + [(k, 0) for k in reversed(keys)]
+
+
+def arvo_steps(steps: list[str]) -> list[tuple[int, int]]:
+    out, held = [], []
+    for step in steps:
+        parts = step.split() if isinstance(step, str) else []
+        verb = parts[0].lower() if parts else ""
+        need(verb in ("press", "down", "release", "up", "tap") and len(parts) in (2, 3),
+             f"bad step {step!r} (use 'press KEY', 'release KEY' or 'tap KEY')")
+        need(len(parts) == 2, f"'{step}': Arvo buttons can't hold delays; drop the delay")
+        k = arvo_key(parts[1])
+        if verb in ("release", "up"):
+            need(k in held, f"'{step}': {parts[1]} isn't held")
+            held.remove(k)
+            out.append((k, 0))
+        else:
+            need(k not in held, f"'{step}': {parts[1]} is already held")
+            if verb == "tap":
+                out += [(k, 1), (k, 0)]
+            else:
+                held.append(k)
+                out.append((k, 1))
+    need(not held, "sequence leaves " + ", ".join(map(key_name, held)) + " held down; add a release")
+    need(len(out) <= ARVO_KEYSTROKES, f"{len(out)} keystrokes; an Arvo button holds {ARVO_KEYSTROKES} "
+                                      "(a tap counts as 2)")
+    return out
+
+
+def arvo_action_str(strokes: list[tuple[int, int]]):
+    """Canonical form: 'disabled', 'key:...' if it is exactly a shortcut, else a step list."""
+    if not strokes:
+        return "disabled"
+    keys = [k for k, _ in strokes[:len(strokes) // 2]]
+    names = {v: m for m, v in ARVO_MODS.items()}
+    if keys and all(k in names for k in keys[:-1]):
+        shortcut = "key:" + "+".join([names[k] for k in keys[:-1]] + [key_name(keys[-1])])
+        if arvo_parse_action(shortcut) == strokes:
+            return shortcut
+    steps, i = [], 0
+    while i < len(strokes):
+        k, a = strokes[i]
+        tap = a == 1 and strokes[i + 1:i + 2] == [(k, 0)]
+        steps.append(f"{'tap' if tap else 'press' if a else 'release'} {key_name(k)}")
+        i += 2 if tap else 1
+    return steps
+
+
+def mask_key(name: str) -> str:
+    n = name.strip().lower().replace("_", "-")
+    n = MASK_ALIASES.get(n, n)
+    need(n in MASK_KEYS, f"'{name}' can't be disabled in game mode (choose from {', '.join(MASK_KEYS)})")
+    return n
+
+
+def mask_from_keys(keys: list[str]) -> int:
+    mask = 0
+    for k in keys:
+        mask |= 1 << MASK_KEYS.index(mask_key(k))
+    return mask
+
+
+def keys_from_mask(mask: int) -> list[str]:
+    return [k for i, k in enumerate(MASK_KEYS) if mask >> i & 1]
+
+
+def arvo_state_path() -> str:
+    return os.path.join(state_dir("arvo"), "profiles.json")
+
+
+def load_state() -> dict[int, dict]:
+    """Profile number -> {name, game_mode, disabled_keys, buttons {1-5: action}}."""
+    path = arvo_state_path()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {n: copy.deepcopy(DEFAULT_ARVO) for n in PROFILES}
+    except (OSError, ValueError) as e:
+        raise RoccatError(f"{path}: {e}")
+    where = f"{path}: not a valid state file ({path}.bak holds the previous version): "
+    need(isinstance(data, dict) and data.get("tool", "roccat-arvo") == "roccat-arvo",
+         f"{where}expected roccat-arvo state")
+    profiles = checked(saved_profiles, where, data)
+    # Validate every saved action and key mask before sync or activation can send a report.
+    return {n: checked(arvo_merge, f"{where}profile {n}: ", DEFAULT_ARVO, profiles.get(n, {}))
+            for n in PROFILES}
+
+
+def save_state(state: dict[int, dict]) -> None:
+    path = arvo_state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        shutil.copy2(path, path + ".bak")
+    write_json(path, {"tool": "roccat-arvo", "format": 1, "updated": now(),
+                      "profiles": {str(n): {**p, "buttons": {str(b): a for b, a in sorted(p["buttons"].items())}}
+                                   for n, p in state.items()}})
+
+
+def arvo_merge(prof: dict, cfg: dict, where: str = "") -> dict:
+    new = copy.deepcopy(prof)
+    for k, v in cfg.items():
+        need(k in ("name", "game_mode", "disabled_keys", "buttons"), f"{where}unknown key '{k}'")
+        if k == "buttons":
+            for b, action in table(v, f"{where}buttons").items():
+                need(str(b).isdigit() and 1 <= int(b) <= 5, f"{where}button '{b}' must be 1-5")
+                try:
+                    new["buttons"][int(b)] = arvo_action_str(arvo_parse_action(action))
+                except RoccatError as e:
+                    raise RoccatError(f"{where}button {b}: {e}")
+        elif k == "game_mode":
+            need(isinstance(v, bool), f"{where}game_mode must be true or false")
+            new[k] = v
+        elif k == "disabled_keys":
+            need(isinstance(v, list) and all(isinstance(x, str) for x in v),
+                 f"{where}disabled_keys must be a list of key names")
+            new[k] = keys_from_mask(mask_from_keys(v))
+        else:
+            need(isinstance(v, str), f"{where}name must be a string")
+            new[k] = v
+    return new
+
+
+def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict], targets: list[int],
+              force: bool = False) -> int:
+    changes = {n: diff_dicts(state[n], new_state[n]) or ["(unchanged; rewriting)"] for n in targets
+               if force or state[n] != new_state[n]}
+    if not preview(changes, args.dry_run):
+        return 0
+    active = dev.active_profile()
+    for n in changes:
+        old, new = state[n], new_state[n]
+        written = []
+        for b, action in sorted(new["buttons"].items()):
+            if force or old["buttons"].get(b) != action:
+                dev.write_button(n, b, arvo_parse_action(action))
+                written.append(f"button {b}")
+        if written:
+            dev.sleep(0.5)  # roccat-tools waits 500 ms after button tables
+        mode = lambda p: (p["game_mode"], p["disabled_keys"])  # noqa: E731
+        mode_changed = force or mode(old) != mode(new)
+        if mode_changed and n == active:
+            dev.write_mode(new)
+            written.append("game mode")
+        state[n] = new
+        save_state(state)  # after each profile, so the state matches what reached the keyboard
+        note = " (game mode applies when activated)" if mode_changed and n != active else ""
+        print(f"Profile {n}: wrote {', '.join(written) or 'nothing on the keyboard'}{note}")
+    return 0
+
+
+def arvo_change(args, cfg: dict, targets: list[int] | None = None, force: bool = False) -> int:
+    """Merge cfg (one [profiles.N] table, or {n: table} when targets is given) and write."""
+    state, dev = load_state(), Arvo.open(args)
+    if targets is None:
+        targets = parse_profiles(args.profile, default=[dev.active_profile()])
+        cfg = {n: cfg for n in targets}
+    new = {**state, **{n: arvo_merge(state[n], cfg[n], f"profile {n}: ") for n in targets}}
+    return arvo_plan(args, dev, state, new, targets, force)
+
+
+# --- Arvo commands ---------------------------------------------------------
+
+def arvo_info(args) -> int:
+    dev = Arvo.open(args)
+    print(f"Firmware:       {dev.firmware_str()}\nActive profile: {dev.active_profile()}\n"
+          f"Game mode:      {'on' if dev.game_mode() else 'off'}\n"
+          f"Disabled keys:  {', '.join(keys_from_mask(dev.key_mask())) or 'none'} (in game mode)")
+    return 0
+
+
+def arvo_profile(args) -> int:
+    dev = Arvo.open(args)
+    if args.number is None and not args.reapply:
+        print(dev.active_profile())
+        return 0
+    n = args.number or dev.active_profile()
+    prof = load_state()[n]
+    dev.activate(n, prof)
+    print(f"Activated profile {n} ({prof['name']}): game mode {'on' if prof['game_mode'] else 'off'}")
+    return 0
+
+
+def arvo_show(args) -> int:
+    state, active = load_state(), None
+    try:
+        dev = Arvo.open(args)
+        active, hw = dev.active_profile(), (dev.game_mode(), keys_from_mask(dev.key_mask()))
+    except RoccatError as e:
+        print(f"(keyboard not readable: {e})\n")
+    for n in parse_profiles(args.profile):
+        p = state[n]
+        print(f"Profile {n}  {p['name']}{'  [active]' if n == active else ''}")
+        print(f"  Game mode   {'on' if p['game_mode'] else 'off'}, "
+              f"disabled keys: {', '.join(p['disabled_keys']) or 'none'}")
+        if n == active and hw != (p["game_mode"], p["disabled_keys"]):
+            print(f"  Keyboard    game mode {'on' if hw[0] else 'off'}, disabled keys: "
+                  f"{', '.join(hw[1]) or 'none'}  (differs; mode key pressed?)")
+        for b in range(1, 6):
+            a = p["buttons"].get(b, "unknown")
+            print(f"  M{b}          {a if isinstance(a, str) else ', '.join(a)}")
+        print()
+    return 0
+
+
+def arvo_dump(args) -> int:
+    state = load_state()
+    profiles = {str(n): {**state[n], "buttons": {str(b): a for b, a in sorted(state[n]["buttons"].items())}}
+                for n in parse_profiles(args.profile)}
+    return write_toml(args, [f"Roccat Arvo profiles, dumped {datetime.date.today()} by roccat {VERSION}",
+                             "Buttons can't be read from the keyboard: this is what roccat last wrote;",
+                             "buttons it never wrote are left out."], profiles)
+
+
+def arvo_apply(args) -> int:
+    cfg = load_toml(args.file)
+    return arvo_change(args, cfg, from_file(args, cfg), args.force)
+
+
+def arvo_bind(args) -> int:
+    need(len(args.bindings) % 2 == 0, "bindings come in pairs: BUTTON ACTION [BUTTON ACTION ...]")
+    return arvo_change(args, {"buttons": {b.lower().lstrip("m"): a
+                                          for b, a in zip(args.bindings[::2], args.bindings[1::2])}})
+
+
+def arvo_set(args) -> int:
+    cfg: dict = {}
+    if args.name is not None:
+        cfg["name"] = args.name
+    if args.game_mode:
+        cfg["game_mode"] = args.game_mode == "on"
+    if args.disable is not None:
+        keys = [k for k in args.disable.split(",") if k.strip()]
+        cfg["disabled_keys"] = [] if args.disable.lower() == "none" else keys
+    need(cfg, "nothing to set (see 'roccat arvo set --help')")
+    return arvo_change(args, cfg)
+
+
+def arvo_sync(args) -> int:
+    state = load_state()
+    return arvo_plan(args, Arvo.open(args), state, state, parse_profiles(args.profile), force=True)
+
+
+def arvo_game_mode(args) -> int:
+    dev = Arvo.open(args)
+    if args.state is None:
+        print("on" if dev.game_mode() else "off")
+    else:
+        dev.set(bytes([A_MODE_KEY, int(args.state == "on")]))
+        print(f"Game mode {args.state} (temporary; use 'set --game-mode' to store it in a profile)")
+    return 0
+
+
+def arvo_actions(args) -> int:
+    print("""Arvo macro button (M1-M5) actions:
+  disabled              do nothing
+  key:[MODS+]KEY        shortcut, e.g. key:ctrl+shift+t (modifiers: shift ctrl win alt)
+  [STEP, ...]           in TOML, up to 10 keystrokes with no delays:
+                          "press KEY", "release KEY", "tap KEY" (a tap is 2 keystrokes)
+  seq:STEP,STEP,...     the same on the command line, e.g. seq:tap h,tap i
+
+Timed macros, media keys, timers and app launching are played by the roccat-tools
+host daemon, not the keyboard, so they are not available here.""")
+    return 0
+
+
+# ==========================================================================
+# CLI
+# ==========================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-d", "--device", help="hidraw node (default: autodetect)")
+    common.add_argument("-v", "--verbose", action="store_true", help="trace HID reports to stderr")
+    ap = argparse.ArgumentParser(prog="roccat", description="Configure Roccat Nyth mice and Arvo keyboards.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    tools = ap.add_subparsers(dest="tool_name", required=True, metavar="DEVICE")
+
+    def commands(name, tool, help):
+        sub = tools.add_parser(name, parents=[common], help=help).add_subparsers(
+            dest="cmd", required=True, metavar="COMMAND")
+
+        def add(cmd, fn, help, *args, profiles=None, required=False, dry_run=False):
+            p = sub.add_parser(cmd, help=help)
+            p.set_defaults(fn=fn, tool=tool)
+            for a in args:
+                p.add_argument(*a[0], **a[1])
+            if profiles:
+                p.add_argument("-p", "--profile", help=profiles, required=required)
+            if dry_run:
+                p.add_argument("-n", "--dry-run", action="store_true", help="show changes, write nothing")
+            return p
+        add("list", cmd_list, f"list connected {tool.NAME} hidraw nodes")
+        add("keys", cmd_keys, "list key names")
+        return add
+
+    def arg(*names, **kw):
+        return names, kw
+
+    profile_n = arg("number", nargs="?", type=int, choices=PROFILES, metavar="N", help="profile to activate")
+    output = arg("-o", "--output", help="file to write (default stdout)")
+    no_backup = arg("--no-backup", action="store_true", help="skip the automatic backup")
+    no_verify = arg("--no-verify", action="store_true", help="skip reading the profile back after writing")
+    which = "1-5, list like 1,3, range like 2-5, or 'all'"
+
+    add = commands("nyth", Nyth, "Nyth mouse")
+    add("info", nyth_info, "firmware version and active profile")
+    add("profile", nyth_profile, "print or activate the active profile", profile_n)
+    add("show", nyth_show, "human-readable summary of profiles", profiles=which + " (default all)")
+    add("dump", nyth_dump, "export profiles as editable TOML", output, profiles=which + " (default all)")
+    add("apply", nyth_apply, "load a TOML file (only keys present are changed)", arg("file"), no_backup, no_verify,
+        profiles="only these profiles from the file", dry_run=True)
+    add("set", nyth_set, "quick settings changes",
+        arg("--cpi", help="comma-separated CPI levels, e.g. 400,800,1600"),
+        arg("--cpi-active", type=int, metavar="N", help="active CPI level 1-5"),
+        arg("--polling", type=int, choices=list(POLLING.values()), help="polling rate Hz"),
+        arg("--sensitivity", metavar="X[,Y]", help="-5..5; two values enable per-axis"),
+        arg("--lights", choices=["on", "off"]),
+        arg("--effect", choices=list(LIGHT_EFFECTS.values())[1:]),
+        arg("--color-effect", choices=list(COLOR_EFFECTS.values())),
+        arg("--speed", type=int, choices=[1, 2, 3], help="light effect speed"),
+        arg("--color", metavar="RRGGBB", help="custom colour for both zones"),
+        arg("--logo", metavar="RRGGBB|palette:N", help="logo zone colour"),
+        arg("--bottom", metavar="RRGGBB|palette:N", help="bottom zone colour"),
+        arg("--name", help="side panel (button set) name"), no_backup, no_verify,
+        profiles=which, required=True, dry_run=True)
+    add("bind", nyth_bind, "bind buttons: bind -p 1 side1 key:ctrl+c shift-side1 cpi-up",
+        arg("bindings", nargs="+", metavar="BUTTON ACTION"),
+        arg("--step", action="append", metavar="STEP",
+            help="macro step for the button bound to 'macro' (repeatable)"),
+        arg("--loop", type=int, default=1, help="macro repeat count (default 1)"),
+        arg("--macro-name", help="macro name stored on the device"), no_backup, no_verify,
+        profiles=which, required=True, dry_run=True)
+    add("copy", nyth_copy, "copy a profile onto others", arg("src", type=int, choices=PROFILES),
+        arg("dst", help="target profiles, e.g. 2 or 2-5"), no_backup, no_verify, dry_run=True)
+    add("backup", nyth_backup_cmd, "raw backup of all profiles and macros (JSON)",
+        arg("-o", "--output", help="file (default ~/.local/state/roccat-nyth/backups/nyth-DATE.json)"))
+    add("restore", nyth_restore, "restore a raw backup", arg("file"), no_backup, no_verify,
+        profiles="only these profiles", dry_run=True)
+    add("reset", nyth_reset, "factory reset all profiles", arg("-y", "--yes", action="store_true"), no_backup)
+    add("driver-state", nyth_driver_state,
+        "who handles multimedia keys: off = mouse (default), on = host driver",
+        arg("state", choices=["on", "off"]))
+    add("actions", nyth_actions, "list button actions")
+    add("buttons", nyth_buttons, "list button names")
+
+    add = commands("arvo", Arvo, "Arvo keyboard")
+    add("info", arvo_info, "firmware, active profile, game mode")
+    add("profile", arvo_profile, "print or activate the active profile", profile_n,
+        arg("--reapply", action="store_true", help="re-send the active profile's game mode and key mask"))
+    add("show", arvo_show, "summary of profiles", profiles=which + " (default all)")
+    add("dump", arvo_dump, "export profiles as editable TOML", output, profiles=which + " (default all)")
+    add("apply", arvo_apply, "load a TOML file (only keys present are changed)", arg("file"),
+        arg("--force", action="store_true", help="rewrite buttons even if unchanged"),
+        profiles="only these profiles from the file", dry_run=True)
+    add("bind", arvo_bind, "bind macro keys: bind 1 key:ctrl+c 2 'seq:tap h,tap i'",
+        arg("bindings", nargs="+", metavar="BUTTON ACTION"),
+        profiles=which + " (default active)", dry_run=True)
+    add("set", arvo_set, "profile name, game mode, keys disabled in game mode", arg("--name"),
+        arg("--game-mode", choices=["on", "off"]),
+        arg("--disable", metavar="KEYS", help=f"comma list from {','.join(MASK_KEYS)}, or 'none'"),
+        profiles=which + " (default active)", dry_run=True)
+    add("sync", arvo_sync, "rewrite the keyboard from saved state",
+        profiles=which + " (default all)", dry_run=True)
+    add("game-mode", arvo_game_mode, "read or toggle game mode now, without saving",
+        arg("state", nargs="?", choices=["on", "off"]))
+    add("actions", arvo_actions, "list button actions")
+    return ap
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if m := re.fullmatch(r"roccat-(nyth|arvo)", os.path.basename(sys.argv[0])):
+        argv.insert(0, m[1])  # invoked through a roccat-nyth / roccat-arvo symlink
+    args = build_parser().parse_args(argv)
+    try:
+        code = args.fn(args)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:  # e.g. `roccat nyth dump | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141
+    except RoccatError as e:
+        print(f"roccat {args.tool.CMD}: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:  # unwritable output file, unreadable state directory, ...
+        print(f"roccat {args.tool.CMD}: {e.filename or 'I/O error'}: {e.strerror or e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

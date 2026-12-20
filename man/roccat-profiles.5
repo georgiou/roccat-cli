@@ -1,0 +1,215 @@
+.TH ROCCAT\-PROFILES 5 "2026-11-14" "roccat-cli 2.1.1" "File Formats"
+.SH NAME
+roccat\-profiles \- TOML profile files for roccat\-nyth and roccat\-arvo
+.SH DESCRIPTION
+The
+.B dump
+command of
+.BR roccat\-nyth (1)
+and
+.BR roccat\-arvo (1)
+writes profiles as a TOML file, and
+.B apply
+loads one.
+The two devices use the same structure with different keys.
+.PP
+A file holds one table per profile,
+.B [profiles.1]
+to
+.BR [profiles.5] .
+.B apply
+merges: profiles that are not in the file are left alone, and within a profile
+only the keys that are present are changed.
+A complete dump applied unchanged does nothing.
+.PP
+The top\-level key
+.B format = 1
+is written by
+.B dump
+and is optional.
+Unknown keys are an error, and nothing is written to the device when a file has
+one.
+.SH NYTH PROFILES
+.TP
+.BR polling_rate " = " \fIHZ
+125, 250, 500 or 1000.
+.SS [profiles.N.cpi]
+.TP
+.BR levels " = [" \fIN\fR ", ...]"
+One to five CPI levels, each 200 to 12000 in steps of 10.
+When fewer than five are given and
+.B enabled
+is absent, the remaining levels are disabled.
+.TP
+.BR enabled " = [" \fIBOOL\fR ", ...]"
+Five booleans: which levels the CPI buttons cycle through.
+.TP
+.BR active " = " \fIN
+The active level, 1 to 5.
+It must be enabled.
+.SS [profiles.N.sensitivity]
+.TP
+.BR advanced " = " \fIBOOL
+When true,
+.B x
+and
+.B y
+are separate; otherwise
+.B x
+is used for both axes.
+.TP
+.BR x ", " y " = " \fIN
+\-5 to 5.
+.SS [profiles.N.lights]
+.TP
+.BR enabled " = " \fIBOOL
+Lighting on or off.
+.TP
+.BR effect " = " \fINAME
+"fully\-lighted", "blinking", "breathing" or "heartbeat".
+.TP
+.BR color_effect " = " \fINAME
+"off", "simultaneously", "up" or "down".
+.TP
+.BR speed " = " \fIN
+1 to 3.
+.TP
+.BR logo ", " bottom
+The colour of a light zone.
+Either a string "RRGGBB", which selects that custom colour, or a table:
+.RS
+.TP
+.BR palette " = " \fIN
+An entry of the mouse's palette, 0 to 255.
+.TP
+.BR rgb " = " \(dqRRGGBB\(dq
+A custom colour.
+.TP
+.BR custom " = " \fIBOOL
+Whether the zone shows
+.B rgb
+(true) or the
+.B palette
+entry (false).
+When absent it is true if
+.B rgb
+is given.
+.RE
+.SS [profiles.N.side_panel]
+.TP
+.BR name " = " \fISTRING
+Name of the fitted side panel, up to 23 bytes.
+.TP
+.BR singles ", " doubles " = " \fIN
+Bit masks of the single and double buttons fitted, as the mouse stores them.
+They rarely need changing.
+.SS [profiles.N.buttons]
+One key per button, with the action as a string:
+.PP
+.EX
+side1 = "key:ctrl+c"
+shift\-side1 = "cpi\-up"
+fin\-left = "macro"
+.EE
+.PP
+Button and action names are listed in
+.BR roccat\-nyth (1).
+.SS [profiles.N.macros.BUTTON]
+The macro for a button that is bound to "macro".
+.TP
+.BR steps " = [" \fISTEP\fR ", ...]"
+The keystrokes, as strings: "press KEY [MS]", "release KEY [MS]",
+"tap KEY [MS]" or "wait MS".
+Up to 480 keystrokes.
+Required when the button has no macro yet.
+.TP
+.BR loop " = " \fIN
+How many times the macro runs, 1 to 255.
+.TP
+.BR name " = " \fISTRING
+The macro's name, up to 31 bytes.
+.TP
+.BR set " = " \fISTRING
+The name of the macro set it belongs to, up to 39 bytes.
+.SH ARVO PROFILES
+.TP
+.BR name " = " \fISTRING
+The profile's name.
+It is kept on the computer, not on the keyboard.
+.TP
+.BR game_mode " = " \fIBOOL
+Game mode for this profile.
+.TP
+.BR disabled_keys " = [" \fIKEY\fR ", ...]"
+The keys switched off in game mode, from "left\-win", "right\-win", "menu",
+"capslock" and "tab".
+.SS [profiles.N.buttons]
+Keys
+.B 1
+to
+.B 5
+for macro keys M1 to M5.
+A value is "disabled", a shortcut such as "key:ctrl+shift+t", or a list of
+steps:
+.PP
+.EX
+1 = "key:win+l"
+2 = ["press leftctrl", "tap c", "tap v", "release leftctrl"]
+3 = "disabled"
+.EE
+.PP
+A step is "press KEY", "release KEY" or "tap KEY".
+A macro key holds up to 10 keystrokes, a tap counting as two; every key
+pressed must be released; there are no delays.
+.PP
+.B dump
+leaves out macro keys that
+.B roccat\-arvo
+has never written, because the keyboard cannot report them.
+.SH EXAMPLES
+A Nyth file that changes a few things on profile 2 and nothing else:
+.PP
+.EX
+[profiles.2]
+polling_rate = 1000
+
+[profiles.2.cpi]
+levels = [800, 1600, 3200]
+active = 2
+
+[profiles.2.lights]
+logo = "ff6600"
+bottom = { palette = 3, custom = false }
+
+[profiles.2.buttons]
+side1 = "key:f1"
+side12 = "macro"
+shift\-wheel\-up = "volume\-up"
+
+[profiles.2.macros.side12]
+name = "rotation"
+steps = ["tap 1 120", "tap 2 120", "press leftshift", "tap 3 50", "release leftshift"]
+.EE
+.PP
+An Arvo file:
+.PP
+.EX
+[profiles.1]
+name = "Desktop"
+game_mode = false
+disabled_keys = []
+
+[profiles.1.buttons]
+1 = "key:ctrl+shift+t"
+2 = "key:win+l"
+.EE
+.PP
+Check a file before writing it:
+.PP
+.EX
+roccat\-nyth apply nyth.toml \-n
+.EE
+.SH SEE ALSO
+.BR roccat (1),
+.BR roccat\-nyth (1),
+.BR roccat\-arvo (1)

@@ -1,0 +1,135 @@
+.TH ROCCAT 1 "2026-11-14" "roccat-cli 2.1.1" "User Commands"
+.SH NAME
+roccat \- configure Roccat Nyth mice and Arvo keyboards
+.SH SYNOPSIS
+.B roccat
+.RB [ \-h ]
+.RB [ \-\-version ]
+.br
+.B roccat nyth
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.br
+.B roccat arvo
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B roccat
+configures two Roccat devices from the command line:
+.TP
+.B nyth
+The Nyth mouse: profiles, CPI, polling rate, sensitivity, lighting, button
+bindings and on\-device macros.
+See
+.BR roccat\-nyth (1).
+.TP
+.B arvo
+The Arvo keyboard: profiles, game mode and macro keys.
+See
+.BR roccat\-arvo (1).
+.PP
+It talks to the devices through
+.I /dev/hidraw*
+feature reports and needs no kernel module and no background daemon.
+.PP
+.B roccat\-nyth
+and
+.B roccat\-arvo
+are symlinks to
+.BR roccat .
+Called by those names it behaves like
+.B roccat nyth
+and
+.BR "roccat arvo" .
+.PP
+Commands that change a device first print what would change.
+With
+.B \-n
+they stop there.
+.SH OPTIONS
+.TP
+.B \-h, \-\-help
+Print help. Every device and every command accepts it.
+.TP
+.B \-\-version
+Print the version and exit.
+.PP
+These options go between the device name and the command:
+.TP
+.BI "\-d, \-\-device " NODE
+Use this hidraw node, for example
+.IR /dev/hidraw3 ,
+instead of detecting the device.
+.TP
+.B \-v, \-\-verbose
+Print every HID report sent and received, in hex, on standard error.
+.SH PROFILE LISTS
+Both devices have five profiles, numbered 1 to 5.
+Commands with
+.B \-p
+take one profile
+.RB ( 3 ),
+a list
+.RB ( 1,3 ),
+a range
+.RB ( 2\-5 ),
+a mix
+.RB ( 1,3\-5 )
+or
+.BR all .
+.SH EXIT STATUS
+.TP
+.B 0
+Success, including a dry run and "No changes".
+.TP
+.B 1
+An error: bad input, device not found or not accessible, a write the device
+rejected, or a read\-back that differs from what was written.
+.B list
+also exits 1 when no device is connected.
+.TP
+.B 2
+Invalid command\-line usage.
+.SH ENVIRONMENT
+.TP
+.B XDG_STATE_HOME
+Directory for backups and the Arvo state file.
+Default:
+.IR ~/.local/state .
+.SH FILES
+.TP
+.I /usr/lib/udev/rules.d/70\-roccat\-cli.rules
+Gives the user logged in at the seat access to the devices' hidraw nodes.
+Without it the commands need root.
+Replug a device if it was connected before the rule was installed.
+.TP
+.I ~/.local/state/roccat\-nyth/backups/
+Automatic Nyth backups.
+.TP
+.I ~/.local/state/roccat\-arvo/profiles.json
+The Arvo state file.
+.SH EXAMPLES
+.EX
+roccat nyth info
+roccat nyth \-v show \-p 1
+roccat arvo \-d /dev/hidraw5 info
+.EE
+.SH NOTES
+The device protocols are taken from roccat\-tools.
+The program is tested against simulated devices, not on every firmware version:
+use
+.B \-n
+first and keep a backup.
+.PP
+Other Roccat devices are not supported.
+.SH SEE ALSO
+.BR roccat\-nyth (1),
+.BR roccat\-arvo (1),
+.BR roccat\-profiles (5),
+.BR udev (7)

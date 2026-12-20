@@ -1,0 +1,54 @@
+# Example: an MMO layout on profile 2. Only the keys present here are changed;
+# everything else on the profile stays as it is on the mouse.
+#
+#   roccat-nyth apply examples/mmo.toml -n   # preview
+#   roccat-nyth apply examples/mmo.toml      # write (auto-backup first)
+format = 1
+
+[profiles.2]
+polling_rate = 1000
+
+[profiles.2.cpi]
+levels = [800, 1600, 3200]   # fewer than 5 disables the rest
+active = 2
+
+[profiles.2.lights]
+enabled = true
+effect = "fully-lighted"
+logo = "ff6600"                         # shorthand for a custom RGB colour
+bottom = { palette = 3, custom = false } # or one of the mouse's palette colours
+
+[profiles.2.side_panel]
+name = "MMO 12"
+
+[profiles.2.buttons]
+# Side grid: 1-9, 0, -, = by default; here F-keys and modifiers
+side1 = "key:f1"
+side2 = "key:f2"
+side3 = "key:f3"
+side4 = "key:f4"
+side5 = "key:ctrl+1"
+side6 = "key:ctrl+2"
+side7 = "key:ctrl+3"
+side8 = "key:ctrl+4"
+side12 = "macro"
+fin-left = "cpi-down"
+fin-right = "cpi-up"
+# EasyShift layer (hold the top button)
+shift-side1 = "key:shift+f1"
+shift-side2 = "key:shift+f2"
+shift-wheel-up = "volume-up"
+shift-wheel-down = "volume-down"
+shift-middle = "play-pause"
+
+[profiles.2.macros.side12]
+name = "rotation"
+loop = 1
+# press/release/tap KEY [delay-ms], wait MS. Delay is applied after that keystroke.
+steps = [
+  "tap 1 120",
+  "tap 2 120",
+  "press leftshift",
+  "tap 3 50",
+  "release leftshift",
+]

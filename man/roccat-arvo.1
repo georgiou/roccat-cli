@@ -1,0 +1,225 @@
+.TH ROCCAT\-ARVO 1 "2026-11-14" "roccat-cli 2.1.1" "User Commands"
+.SH NAME
+roccat\-arvo \- configure a Roccat Arvo keyboard
+.SH SYNOPSIS
+.B roccat\-arvo
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.br
+.B roccat arvo
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B roccat\-arvo
+configures a Roccat Arvo (ROC\-12\-500).
+The keyboard stores:
+.IP \(bu 2
+the active profile, 1 to 5;
+.IP \(bu 2
+game mode, the state of the mode key;
+.IP \(bu 2
+which of five keys are switched off in game mode;
+.IP \(bu 2
+for each profile, macro keys M1 to M5, each holding up to 10 keystrokes.
+.PP
+The keyboard cannot report its macro keys.
+.B roccat\-arvo
+therefore records everything it writes in a state file and treats that file
+as the record of what is on the keyboard.
+Macro keys it has never written are shown as
+.BR unknown .
+.PP
+Game mode and the disabled keys are single settings on the keyboard.
+They are kept per profile in the state file and sent when a profile is
+activated.
+Changing them on a profile that is not active only updates the state file.
+.PP
+.B \-d
+and
+.B \-v
+are described in
+.BR roccat (1).
+.SH COMMANDS
+.TP
+.B list
+List the Arvo's hidraw nodes.
+Interface 0 is the one used for configuration.
+.TP
+.B info
+Print the firmware version, active profile, game mode and disabled keys, as
+read from the keyboard.
+.TP
+.BR profile " [" \fIN\fR "] [" \-\-reapply ]
+Without arguments, print the active profile.
+With
+.IR N ,
+make that profile active and send its game mode and disabled keys.
+.B \-\-reapply
+sends the active profile's settings again, which is useful after replugging
+the keyboard or pressing the mode key.
+.TP
+.BR show " [" \-p " " \fILIST\fR ]
+Print the profiles from the state file, and mark the active one.
+If the keyboard's game mode differs from the state file, both are shown.
+.TP
+.BR dump " [" \-p " " \fILIST\fR "] [" \-o " " \fIFILE\fR ]
+Write the profiles from the state file as TOML, in the format described in
+.BR roccat\-profiles (5).
+.TP
+\fBapply\fR \fIFILE\fR [\fB\-p\fR \fILIST\fR] [\fB\-\-force\fR]
+Load a TOML file.
+Only the keys present in the file are changed.
+.B \-\-force
+writes the macro keys again even when the state file says they are unchanged.
+.TP
+\fBbind\fR [\fB\-p\fR \fILIST\fR] \fIBUTTON ACTION\fR [\fIBUTTON ACTION\fR...]
+Bind macro keys.
+.I BUTTON
+is
+.B 1
+to
+.BR 5 ,
+or
+.B M1
+to
+.BR M5 .
+Without
+.B \-p
+the active profile is changed.
+.TP
+\fBset\fR [\fB\-p\fR \fILIST\fR] [\fIOPTIONS\fR]
+Change a profile.
+Without
+.B \-p
+the active profile is changed.
+.RS
+.TP
+.BI \-\-name " NAME"
+The profile's name, kept in the state file only.
+.TP
+.BR \-\-game\-mode " " on | off
+Game mode for this profile.
+.TP
+.BI \-\-disable " KEYS"
+The keys that are off in game mode: a comma\-separated list from
+.BR left\-win ,
+.BR right\-win ,
+.BR menu ,
+.B capslock
+and
+.BR tab ,
+or
+.BR none .
+.BR lwin ,
+.B rwin
+and
+.B caps
+are accepted as short forms.
+.RE
+.TP
+.BR sync " [" \-p " " \fILIST\fR ]
+Write the state file to the keyboard again: every recorded macro key, and the
+active profile's game mode.
+Use it on a new machine after copying the state file, or when the keyboard and
+the state file may have drifted apart.
+.TP
+.BR game\-mode " [" on | off ]
+Without an argument, print game mode as read from the keyboard.
+With one, switch it now without changing the state file.
+.TP
+.BR actions ", " keys
+List the action forms and the key names the Arvo can send.
+.SH OPTIONS
+.TP
+.BI "\-p, \-\-profile " LIST
+The profiles to act on:
+.BR 3 ,
+.BR 1,3 ,
+.B 2\-5
+or
+.BR all .
+.TP
+.BI "\-o, \-\-output " FILE
+Where
+.B dump
+writes.
+Default: standard output.
+.TP
+.B \-n, \-\-dry\-run
+Print the changes and write nothing.
+Accepted by
+.BR apply ,
+.BR bind ,
+.B set
+and
+.BR sync .
+.SH ACTIONS
+.TP
+.B disabled
+The key does nothing.
+.TP
+.BR key: [\fIMOD\fB+\fR...]\fIKEY
+A shortcut, for example
+.BR key:ctrl+shift+t .
+Modifiers:
+.BR shift ,
+.BR ctrl ,
+.BR win ,
+.BR alt .
+They are pressed in that order and released in reverse.
+.TP
+.BI seq: STEP , STEP ,\fR...
+A sequence of steps:
+.BI press " KEY\fR,"
+.BI release " KEY"
+or
+.BI tap " KEY\fR."
+A tap counts as two keystrokes.
+Every key pressed must be released, and there are no delays.
+.PP
+A macro key holds at most 10 keystrokes.
+.B roccat\-arvo keys
+lists the keys the Arvo can send; F13 to F24 and the non\-US # key, for
+example, are not among them.
+.PP
+Timed macros, media keys, timers, starting applications and switching
+profiles from a macro key are done by a host program in roccat\-tools, not by
+the keyboard, and are not available.
+.SH FILES
+.TP
+.I ~/.local/state/roccat\-arvo/profiles.json
+The state file.
+It is rewritten after each profile is written to the keyboard.
+.TP
+.I ~/.local/state/roccat\-arvo/profiles.json.bak
+The state file as it was before the last change.
+.SH EXAMPLES
+Bind M1 on the active profile and M3 on profile 2:
+.PP
+.EX
+roccat\-arvo bind 1 key:ctrl+shift+t
+roccat\-arvo bind \-p 2 3 "seq:press leftctrl,tap c,tap v,release leftctrl"
+.EE
+.PP
+A gaming profile with the Windows and menu keys off, then switch to it:
+.PP
+.EX
+roccat\-arvo set \-p 2 \-\-name Gaming \-\-game\-mode on \-\-disable lwin,rwin,menu
+roccat\-arvo profile 2
+.EE
+.PP
+Send the active profile's settings again at login:
+.PP
+.EX
+roccat\-arvo profile \-\-reapply
+.EE
+.SH SEE ALSO
+.BR roccat (1),
+.BR roccat\-nyth (1),
+.BR roccat\-profiles (5)

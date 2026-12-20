@@ -1,0 +1,8 @@
+# roccat-cli: let the user logged in at the seat open these Roccat hidraw nodes,
+# so `roccat nyth` and `roccat arvo` work without root.
+# This file must sort before 73-seat-late.rules for TAG+="uaccess" to take effect.
+
+# Nyth mouse (black 1e7d:2e7c, white 1e7d:2e7d)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="2e7c|2e7d", TAG+="uaccess"
+# Arvo keyboard (1e7d:30d4)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="30d4", TAG+="uaccess"

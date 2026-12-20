@@ -1,0 +1,28 @@
+# Example Arvo profiles.  roccat-arvo apply examples/arvo.toml -n   (preview)
+# Only keys present are changed. Buttons: "disabled", "key:MODS+KEY", or a list of
+# up to 10 keystrokes ("press KEY", "release KEY", "tap KEY" = 2), no delays.
+format = 1
+
+[profiles.1]
+name = "Desktop"
+game_mode = false
+disabled_keys = []
+
+[profiles.1.buttons]
+1 = "key:ctrl+shift+t"        # reopen tab
+2 = "key:win+l"               # lock
+3 = ["press leftctrl", "tap c", "tap v", "release leftctrl"]   # copy, paste
+4 = "key:ctrl+alt+t"          # terminal
+5 = "key:sysrq"
+
+[profiles.2]
+name = "Gaming"
+game_mode = true
+disabled_keys = ["left-win", "right-win", "menu"]
+
+[profiles.2.buttons]
+1 = "key:f9"
+2 = "key:f10"
+3 = "key:f11"
+4 = "key:f12"
+5 = ["tap 1", "tap 2", "tap 3"]

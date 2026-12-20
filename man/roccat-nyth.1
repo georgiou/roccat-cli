@@ -1,0 +1,370 @@
+.TH ROCCAT\-NYTH 1 "2026-11-14" "roccat-cli 2.1.1" "User Commands"
+.SH NAME
+roccat\-nyth \- configure a Roccat Nyth mouse
+.SH SYNOPSIS
+.B roccat\-nyth
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.br
+.B roccat nyth
+.RB [ \-d
+.IR NODE ]
+.RB [ \-v ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B roccat\-nyth
+reads and changes what a Roccat Nyth (ROC\-11\-900) stores: five profiles, each
+with CPI levels, polling rate, sensitivity, lighting, 40 button bindings and
+on\-device macros.
+.PP
+.B \-d
+and
+.B \-v
+are described in
+.BR roccat (1).
+.SH COMMANDS
+.SS Reading
+.TP
+.B list
+List the Nyth's hidraw nodes.
+Interface 0 is the one used for configuration.
+.TP
+.B info
+Print the firmware version and the active profile.
+.TP
+.BR show " [" \-p " " \fILIST\fR ]
+Print a summary of the profiles: CPI levels with the active one in brackets,
+polling rate, sensitivity, lighting, every button with its EasyShift binding,
+and macros.
+Default: all profiles.
+.TP
+.BR dump " [" \-p " " \fILIST\fR "] [" \-o " " \fIFILE\fR ]
+Write the profiles as TOML, in the format described in
+.BR roccat\-profiles (5).
+Default: all profiles, to standard output.
+.TP
+.BR backup " [" \-o " " \fIFILE\fR ]
+Save all five profiles and their macros as raw JSON.
+Default file:
+.IR ~/.local/state/roccat\-nyth/backups/nyth\-DATE\-TIME.json .
+.TP
+.BR actions ", " buttons ", " keys
+List the action, button and key names.
+.SS Changing
+.TP
+.BR profile " [" \fIN\fR ]
+Without
+.IR N ,
+print the active profile.
+With it, make profile
+.I N
+active.
+.TP
+\fBset \-p\fR \fILIST\fR [\fIOPTIONS\fR]
+Change settings on the listed profiles:
+.RS
+.TP
+.BI \-\-cpi " N,N,..."
+One to five CPI levels, each 200 to 12000 in steps of 10.
+Levels not given are disabled.
+.TP
+.BI \-\-cpi\-active " N"
+The active CPI level, 1 to 5.
+.TP
+.BI \-\-polling " HZ"
+Polling rate: 125, 250, 500 or 1000.
+.TP
+.BI \-\-sensitivity " X\fR[\fB,\fIY\fR]"
+Sensitivity from \-5 to 5.
+Two values set the axes separately.
+.TP
+.BR \-\-lights " " on | off
+Switch the lighting.
+.TP
+.BI \-\-effect " NAME"
+.BR fully\-lighted ,
+.BR blinking ,
+.B breathing
+or
+.BR heartbeat .
+.TP
+.BI \-\-color\-effect " NAME"
+.BR off ,
+.BR simultaneously ,
+.B up
+or
+.BR down .
+.TP
+.BI \-\-speed " N"
+Effect speed, 1 to 3.
+.TP
+.BI \-\-color " RRGGBB"
+A custom colour for both light zones.
+.TP
+.BI \-\-logo " RRGGBB\fR|\fBpalette:\fIN"
+.TQ
+.BI \-\-bottom " RRGGBB\fR|\fBpalette:\fIN"
+The colour of one zone: a custom colour, or entry
+.I N
+of the mouse's palette.
+.TP
+.BI \-\-name " NAME"
+The side panel name, up to 23 bytes.
+.RE
+.TP
+\fBbind \-p\fR \fILIST BUTTON ACTION\fR [\fIBUTTON ACTION\fR...]
+Bind buttons.
+See
+.B BUTTONS
+and
+.BR ACTIONS .
+To put a macro on a button, bind it to
+.B macro
+and give the steps:
+.RS
+.TP
+.BI \-\-step " STEP"
+One macro step; repeat the option for each step.
+See
+.BR "MACRO STEPS" .
+.TP
+.BI \-\-loop " N"
+How many times the macro runs, 1 to 255.
+Default: 1.
+.TP
+.BI \-\-macro\-name " NAME"
+The macro's name, stored on the mouse.
+.RE
+.TP
+\fBapply\fR \fIFILE\fR [\fB\-p\fR \fILIST\fR]
+Load a TOML file.
+Only the keys present in the file are changed, so a file may hold a few
+buttons of one profile.
+.B \-p
+restricts it to some of the profiles in the file.
+.TP
+.BI copy " SRC DST"
+Copy profile
+.I SRC
+onto the profiles in the list
+.IR DST .
+.TP
+\fBrestore\fR \fIFILE\fR [\fB\-p\fR \fILIST\fR]
+Write a backup made by
+.B backup
+or by an earlier change back to the mouse.
+.TP
+.BR reset " [" \-y "] [" \-\-no\-backup ]
+Reset all profiles to factory defaults.
+Asks for confirmation unless
+.B \-y
+is given; a full backup is saved first.
+.TP
+.BR driver\-state " " on | off
+.B off
+(the default) makes the mouse send multimedia keys itself.
+.B on
+leaves them to a host driver, which does not exist on Linux.
+.SH OPTIONS
+.TP
+.BI "\-p, \-\-profile " LIST
+The profiles to act on:
+.BR 3 ,
+.BR 1,3 ,
+.B 2\-5
+or
+.BR all .
+Required by
+.B set
+and
+.BR bind .
+.TP
+.BI "\-o, \-\-output " FILE
+Where
+.B dump
+and
+.B backup
+write.
+.TP
+.B \-y, \-\-yes
+Do not ask before
+.BR reset .
+.PP
+.BR set ,
+.BR bind ,
+.BR apply ,
+.B copy
+and
+.B restore
+also accept:
+.TP
+.B \-n, \-\-dry\-run
+Print the changes and write nothing.
+.TP
+.B \-\-no\-backup
+Do not save a backup of the affected profiles first.
+Also accepted by
+.BR reset .
+.TP
+.B \-\-no\-verify
+Do not read the profile back after writing.
+.SH HOW A CHANGE IS MADE
+.IP 1. 4
+The current profile is read from the mouse and a field\-by\-field list of
+changes is printed.
+.IP 2. 4
+With
+.B \-n
+the command stops.
+.IP 3. 4
+A backup of the affected profiles is saved.
+.IP 4. 4
+Only the reports that changed are written.
+.IP 5. 4
+The profile is read back and compared with what was written.
+.PP
+If the mouse rejects a write, or the read\-back differs, the command exits
+with status 1 and prints the
+.B restore
+command for the backup from step 3.
+Input is validated before anything is sent, so a bad file or option writes
+nothing.
+.SH BUTTONS
+.BR left ,
+.BR right ,
+.BR middle ,
+.BR wheel\-up ,
+.BR wheel\-down ,
+.BR top ,
+.BR fin\-left ,
+.BR fin\-right ,
+and
+.B side1
+to
+.BR side12 .
+.PP
+Prefix a name with
+.B shift\-
+for its binding while the EasyShift button is held, for example
+.BR shift\-side1 .
+.B top
+is the EasyShift button by default.
+.SH ACTIONS
+.TP
+.BR key: [\fIMOD\fB+\fR...]\fIKEY
+A keyboard shortcut, for example
+.B key:f5
+or
+.BR key:ctrl+shift+t .
+Modifiers:
+.BR ctrl ,
+.BR shift ,
+.BR alt ,
+.BR win .
+.B roccat\-nyth keys
+lists the key names; a usage code such as
+.B 0x64
+also works.
+.TP
+.B macro
+Run the macro stored for that button.
+.TP
+.BI raw: TT : MM : KK
+The three raw bytes of a binding, in hex.
+Bindings that have no name are shown this way and pass through unchanged.
+.TP
+named actions
+For example
+.BR click ,
+.BR menu ,
+.BR disabled ,
+.BR cpi\-up ,
+.BR cpi\-cycle ,
+.BR profile\-cycle ,
+.BR profile\-3 ,
+.BR easyshift ,
+.BR play\-pause ,
+.BR volume\-up .
+.B roccat\-nyth actions
+prints the full list.
+.PP
+Actions marked in that list as needing the Roccat host daemon (opening
+applications, timers, Windows folders and functions) only notify a host
+program and do nothing on Linux.
+Bind a
+.B key:
+shortcut and map it in the desktop environment.
+.SH MACRO STEPS
+.TP
+.BI press " KEY \fR[\fIMS\fR]"
+Key down, then wait
+.I MS
+milliseconds.
+.TP
+.BI release " KEY \fR[\fIMS\fR]"
+Key up, then wait
+.I MS
+milliseconds.
+.TP
+.BI tap " KEY \fR[\fIMS\fR]"
+Press, 10 ms, release, then
+.I MS
+(default 10).
+.TP
+.BI wait " MS"
+Add
+.I MS
+to the previous keystroke's delay.
+.PP
+A macro holds up to 480 keystrokes, a tap counting as two, with delays up to
+65535 ms.
+Macros run on the mouse.
+.SH FILES
+.TP
+.I ~/.local/state/roccat\-nyth/backups/
+Backups, one JSON file per change.
+They are not removed automatically.
+.SH EXAMPLES
+Back up, then look at profile 1:
+.PP
+.EX
+roccat\-nyth backup
+roccat\-nyth show \-p 1
+.EE
+.PP
+Three CPI levels and 1000 Hz on every profile:
+.PP
+.EX
+roccat\-nyth set \-p all \-\-cpi 400,800,1600 \-\-polling 1000
+.EE
+.PP
+Preview a binding, then make it:
+.PP
+.EX
+roccat\-nyth bind \-p 1 side1 key:ctrl+c shift\-side1 cpi\-up \-n
+roccat\-nyth bind \-p 1 side1 key:ctrl+c shift\-side1 cpi\-up
+.EE
+.PP
+A macro on the left fin button:
+.PP
+.EX
+roccat\-nyth bind \-p 1 fin\-left macro \-\-step "tap h" \-\-step "tap i 50"
+.EE
+.PP
+Edit everything in a file:
+.PP
+.EX
+roccat\-nyth dump \-o nyth.toml
+roccat\-nyth apply nyth.toml \-n
+roccat\-nyth apply nyth.toml
+.EE
+.SH BUGS
+Firmware flashing and sensor calibration are not implemented.
+.SH SEE ALSO
+.BR roccat (1),
+.BR roccat\-arvo (1),
+.BR roccat\-profiles (5)
