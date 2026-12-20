@@ -136,7 +136,7 @@ Every Nyth command that writes (`apply`, `set`, `bind`, `copy`, `restore`) works
 4. It writes only the reports that changed.
 5. It reads the profile back and compares it with what it wrote.
 
-If the mouse rejects a write, or the read-back differs, the command exits with status 1 and prints the `roccat nyth restore …` command for the backup it just made. `--no-backup` and `--no-verify` skip steps 3 and 5.
+If the mouse rejects a write or the read-back fails or differs, the command exits with status 1 and prints the `roccat nyth restore …` command for the backup it just made. A macro mismatch names the affected button. `--no-backup` and `--no-verify` skip steps 3 and 5.
 
 Config files, backups and command-line values are validated before anything is sent, so a bad file writes nothing. The replies from the mouse are checked too, so pointing `-d` at the wrong hidraw node is refused.
 
@@ -163,7 +163,9 @@ The Arvo keeps much less on the device than the Nyth:
 | game-mode key mask | which of left-win, right-win, menu, capslock and tab are off in game mode |
 | macro buttons M1–M5, per profile | up to 10 keystrokes each, no delays |
 
-The keyboard can't report its button tables back. `roccat-arvo` therefore records what it writes in `~/.local/state/roccat-arvo/profiles.json`, keeping the previous version as `.bak`. That file is the record of what is on the keyboard. Buttons it has never written show as `unknown`.
+The keyboard can't report its button tables back. `roccat-arvo` therefore records what it writes in `~/.local/state/roccat-arvo/profiles.json`, keeping the previous version as `.bak`. Buttons it has never written show as `unknown`.
+
+If a write fails partway through a profile, the error identifies the failed operation and lists the reports that succeeded. The state file keeps those successful changes. Failed and unattempted bindings retain their last recorded values. Reconnect the keyboard and repeat the command to finish the changes.
 
 ```sh
 roccat-arvo info                                   # firmware, active profile, game mode, key mask

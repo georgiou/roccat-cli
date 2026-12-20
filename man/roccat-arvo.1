@@ -194,8 +194,10 @@ the keyboard, and are not available.
 .SH FILES
 .TP
 .I ~/.local/state/roccat\-arvo/profiles.json
-The state file.
-It is rewritten after each profile is written to the keyboard.
+The state file is updated after each changed profile.
+If a write fails partway through a profile, completed writes are recorded.
+Failed and unattempted bindings keep their last recorded values.
+Repeat the command to finish the changes.
 .TP
 .I ~/.local/state/roccat\-arvo/profiles.json.bak
 The state file as it was before the last change.

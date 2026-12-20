@@ -537,6 +537,12 @@ class Nyth(Device):
         self.write(bytes([R_INFO, 6, 0x01, 0, 0, 0]))
 
 
+def nyth_report_name(what: str | int) -> str:
+    if isinstance(what, int):
+        return f"macro {BUTTON_NAMES[what]}"
+    return "side panel" if what == "button_set" else what
+
+
 @dataclasses.dataclass
 class NythProfile:
     """Raw reports for one profile; macros keyed by button index."""
@@ -557,8 +563,8 @@ class NythProfile:
         p.macros = {i: dev.read_macro(n, i) for i in p.macro_buttons()}
         return p
 
-    def differences(self, old: "NythProfile") -> list[str]:
-        """Names of the sections and macros that differ from old (ignoring headers and checksum)."""
+    def differences(self, old: "NythProfile") -> list[str | int]:
+        """Section names and macro button indices that differ (ignoring headers and checksum)."""
         out = [attr for attr, _, _, _, end in SECTIONS if getattr(self, attr)[3:end] != getattr(old, attr)[3:end]]
         return out + [i for i in self.macro_buttons() if self.macros[i][2:] != old.macros.get(i, b"")[2:]]
 
@@ -568,10 +574,9 @@ class NythProfile:
         for what in self.differences(old):
             if isinstance(what, int):
                 dev.write_macro(n, what, self.macros[what])
-                done.append(f"macro {BUTTON_NAMES[what]}")
             else:
                 dev.put(n, {a: rid for a, rid, *_ in SECTIONS}[what], getattr(self, what))
-                done.append(what.replace("button_set", "side panel"))
+            done.append(nyth_report_name(what))
         return done
 
     def to_json(self) -> dict:
@@ -850,9 +855,14 @@ def nyth_plan(args, dev: Nyth, desired, targets: list[int]) -> int:
         if args.no_verify:
             print(f"Profile {n}: wrote {', '.join(written)}")
             continue
-        differs = new.differences(NythProfile.read(dev, n))
-        need(not differs, f"profile {n}: the mouse did not store what was written "
-                          f"({', '.join(differs)}){hint}")
+        try:
+            actual = NythProfile.read(dev, n)
+        except RoccatError as e:
+            raise RoccatError(f"profile {n}: could not verify the write: {e}{hint}") from e
+        differs = new.differences(actual)
+        if differs:
+            names = ", ".join(map(nyth_report_name, differs))
+            raise RoccatError(f"profile {n}: the mouse did not store what was written ({names}){hint}")
         print(f"Profile {n}: wrote {', '.join(written)}; read back and verified")
     return 0
 
@@ -1076,9 +1086,11 @@ class Arvo(Device):
     def key_mask(self) -> int:
         return self.get(A_KEY_MASK, 2)[1]
 
-    def write_mode(self, prof: dict) -> None:
-        self.set(bytes([A_MODE_KEY, int(prof["game_mode"])]))
-        self.set(bytes([A_KEY_MASK, mask_from_keys(prof["disabled_keys"])]))
+    def write_game_mode(self, enabled: bool) -> None:
+        self.set(bytes([A_MODE_KEY, int(enabled)]))
+
+    def write_key_mask(self, keys: list[str]) -> None:
+        self.set(bytes([A_KEY_MASK, mask_from_keys(keys)]))
 
     def write_button(self, n: int, button: int, strokes: list[tuple[int, int]]) -> None:
         self.set(bytes([A_BUTTON, n, button]) + b"".join(
@@ -1087,7 +1099,8 @@ class Arvo(Device):
     def activate(self, n: int, prof: dict) -> None:
         """What roccat-tools' arvo_profile_activate does."""
         self.set(bytes([A_PROFILE, n]))
-        self.write_mode(prof)
+        self.write_game_mode(prof["game_mode"])
+        self.write_key_mask(prof["disabled_keys"])
 
 
 def arvo_key(name: str) -> int:
@@ -1242,20 +1255,41 @@ def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict
     active = dev.active_profile()
     for n in changes:
         old, new = state[n], new_state[n]
-        written = []
-        for b, action in sorted(new["buttons"].items()):
-            if force or old["buttons"].get(b) != action:
-                dev.write_button(n, b, arvo_parse_action(action))
-                written.append(f"button {b}")
-        if written:
-            dev.sleep(0.5)  # roccat-tools waits 500 ms after button tables
-        mode = lambda p: (p["game_mode"], p["disabled_keys"])  # noqa: E731
-        mode_changed = force or mode(old) != mode(new)
-        if mode_changed and n == active:
-            dev.write_mode(new)
-            written.append("game mode")
-        state[n] = new
-        save_state(state)  # after each profile, so the state matches what reached the keyboard
+        mode_changed = force or any(old[k] != new[k] for k in ("game_mode", "disabled_keys"))
+        applied = copy.deepcopy(old)
+        written, problems = [], []
+        try:
+            for b, action in sorted(new["buttons"].items()):
+                if force or old["buttons"].get(b) != action:
+                    what = f"button {b}"
+                    dev.write_button(n, b, arvo_parse_action(action))
+                    applied["buttons"][b] = action
+                    written.append(what)
+            if written:
+                dev.sleep(0.5)  # roccat-tools waits 500 ms after button tables
+            if mode_changed and n == active:
+                what = "game mode"
+                dev.write_game_mode(new["game_mode"])
+                applied["game_mode"] = new["game_mode"]
+                written.append(what)
+                what = "key mask"
+                dev.write_key_mask(new["disabled_keys"])
+                applied["disabled_keys"] = new["disabled_keys"]
+                written.append(what)
+            applied = new  # Commit local-only changes once all reports have succeeded.
+        except RoccatError as e:
+            problems.append(f"{what}: {e}")
+        finally:
+            # Keep completed reports even on disconnect or Ctrl-C, without rotating .bak per button.
+            if applied != old:
+                state[n] = applied
+                try:
+                    save_state(state)
+                except OSError as e:
+                    problems.append(f"could not update {arvo_state_path()}: {e}")
+        if problems:
+            done = f"; wrote {', '.join(written)} before the failure" if written else ""
+            raise RoccatError(f"profile {n}: {'; '.join(problems)}{done}")
         note = " (game mode applies when activated)" if mode_changed and n != active else ""
         print(f"Profile {n}: wrote {', '.join(written) or 'nothing on the keyboard'}{note}")
     return 0
@@ -1358,7 +1392,7 @@ def arvo_game_mode(args) -> int:
     if args.state is None:
         print("on" if dev.game_mode() else "off")
     else:
-        dev.set(bytes([A_MODE_KEY, int(args.state == "on")]))
+        dev.write_game_mode(args.state == "on")
         print(f"Game mode {args.state} (temporary; use 'set --game-mode' to store it in a profile)")
     return 0
 

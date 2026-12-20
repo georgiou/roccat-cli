@@ -227,8 +227,8 @@ Only the reports that changed are written.
 .IP 5. 4
 The profile is read back and compared with what was written.
 .PP
-If the mouse rejects a write, or the read\-back differs, the command exits
-with status 1 and prints the
+If the mouse rejects a write or the read\-back fails or differs, the command
+exits with status 1 and prints the
 .B restore
 command for the backup from step 3.
 Input is validated before anything is sent, so a bad file or option writes

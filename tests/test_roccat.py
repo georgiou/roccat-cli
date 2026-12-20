@@ -330,20 +330,50 @@ steps = ["tap 1 100", "tap 2 100", "tap 3 100"]
 class NythSafetyTests(Base):
     DEVICE, FAKE = rc.Nyth, FakeNyth
 
-    def drop_button_writes(self):
-        """A mouse that acknowledges button tables without storing them."""
+    def drop_writes(self, report):
+        """A mouse that acknowledges a report without storing it."""
         real = self.fake.set_feature
-        self.fake.set_feature = lambda d: None if d[0] == rc.R_BUTTONS else real(d)
+        self.fake.set_feature = lambda d: None if d[0] == report else real(d)
 
     def test_read_back_catches_a_write_that_did_not_stick(self):
-        self.drop_button_writes()
+        self.drop_writes(rc.R_BUTTONS)
         code, out, err = self.run_cli("bind", "-p", "1", "side1", "key:f5")
         self.assertEqual(code, 1)
         self.assertIn("did not store what was written (buttons)", err)
         self.assertRegex(err, r"restore with: roccat nyth restore \S+nyth-\d+-\d+\.json")
 
+    def test_macro_mismatch_names_button_and_backup(self):
+        self.drop_writes(rc.R_MACRO)
+        code, out, err = self.run_cli("bind", "-p", "1", "shift-side1", "macro", "--step", "tap a")
+        self.assertEqual(code, 1)
+        self.assertIn("did not store what was written (macro shift-side1)", err)
+        backup = out.split("Backup: ")[1].strip()
+        self.assertTrue(pathlib.Path(backup).is_file())
+        self.assertIn(f"restore with: roccat nyth restore {backup}", err)
+
+    def test_mixed_button_and_macro_mismatch_without_backup(self):
+        self.drop_writes(rc.R_BUTTONS)
+        code, _, err = self.run_cli("bind", "-p", "2", "left", "macro", "--step", "tap b", "--no-backup")
+        self.assertEqual(code, 1)
+        self.assertIn("did not store what was written (buttons, macro left)", err)
+        self.assertNotIn("restore with", err)
+
+    def test_read_error_during_verification_points_at_backup(self):
+        read = self.fake.get_feature
+
+        def fail_macro_read(rid, size):
+            if rid == rc.R_MACRO:
+                raise OSError("disconnected")
+            return read(rid, size)
+
+        self.fake.get_feature = fail_macro_read
+        code, _, err = self.run_cli("bind", "-p", "1", "side1", "macro", "--step", "tap a")
+        self.assertEqual(code, 1)
+        self.assertIn("disconnected", err)
+        self.assertIn("restore with: roccat nyth restore", err)
+
     def test_no_verify_skips_the_read_back(self):
-        self.drop_button_writes()
+        self.drop_writes(rc.R_BUTTONS)
         code, out, _ = self.run_cli("bind", "-p", "1", "side1", "key:f5", "--no-verify")
         self.assertEqual(code, 0)
         self.assertNotIn("verified", out)
@@ -476,6 +506,79 @@ class ArvoCliTests(Base):
         before = len(self.fake.writes)
         self.assertIn("No changes.", self.run_cli("bind", "1", "key:ctrl+c")[1])
         self.assertEqual(len(self.fake.writes), before)
+
+    def reject_report(self, *prefix):
+        write = self.fake.set_feature
+
+        def reject(data):
+            if data.startswith(bytes(prefix)):
+                raise OSError("disconnected")
+            write(data)
+
+        return mock.patch.object(self.fake, "set_feature", reject)
+
+    def test_partial_bind_records_only_successful_buttons(self):
+        self.run_cli("bind", "1", "key:a", "2", "key:b")
+        path = pathlib.Path(rc.arvo_state_path())
+        before = path.read_text()
+        with self.reject_report(rc.A_BUTTON, 1, 2):
+            code, _, err = self.run_cli("bind", "-p", "1,2", "1", "key:c", "2", "key:d", "3", "key:e")
+        self.assertEqual(code, 1)
+        self.assertEqual(rc.load_state()[1]["buttons"], {1: "key:c", 2: "key:b"})
+        self.assertEqual(path.with_suffix(".json.bak").read_text(), before)
+        self.assertEqual(set(self.fake.buttons), {(1, 1), (1, 2)})
+        self.assertIn("profile 1", err)
+        self.assertIn("button 2", err)
+        self.assertIn("disconnected", err)
+        self.assertIn("wrote button 1", err)
+
+        # Reverting M1 must actually send a report, not say "No changes."
+        self.assertEqual(self.run_cli("bind", "1", "key:a")[0], 0)
+        self.assertEqual(self.fake.strokes(1, 1), [("a", 1), ("a", 0)])
+
+    def test_failed_first_write_does_not_create_state(self):
+        with self.reject_report(rc.A_BUTTON):
+            code, _, err = self.run_cli("bind", "1", "key:a")
+        self.assertEqual(code, 1)
+        self.assertIn("button 1", err)
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
+
+    def test_partial_mode_write_records_buttons_and_mode_but_not_mask(self):
+        cfg = self.path("mode.toml", '''
+[profiles.1]
+name = "Work"
+game_mode = false
+disabled_keys = ["lwin"]
+buttons = { 1 = "key:a" }
+''')
+        with self.reject_report(rc.A_KEY_MASK):
+            code, _, err = self.run_cli("apply", cfg)
+        self.assertEqual(code, 1)
+        self.assertIn("key mask", err)
+        self.assertEqual((self.fake.mode, self.fake.mask), (0, 0x10))
+        self.assertEqual(rc.load_state()[1], {"name": "Default", "game_mode": False,
+                                               "disabled_keys": ["tab"], "buttons": {1: "key:a"}})
+        self.fake.writes.clear()
+        self.assertEqual(self.run_cli("apply", cfg)[0], 0)
+        self.assertEqual(self.fake.mask, 1)
+        self.assertFalse(any(w[0] == rc.A_BUTTON for w in self.fake.writes))
+        self.assertEqual(rc.load_state()[1]["name"], "Work")
+
+    def test_state_save_error_does_not_hide_partial_write(self):
+        with self.reject_report(rc.A_BUTTON, 1, 2), \
+                mock.patch.object(rc, "save_state", side_effect=OSError("disk full")):
+            code, _, err = self.run_cli("bind", "1", "key:a", "2", "key:b")
+        self.assertEqual(code, 1)
+        self.assertIn("wrote button 1", err)
+        self.assertIn("button 2", err)
+        self.assertIn("disconnected", err)
+        self.assertIn("profiles.json", err)
+        self.assertIn("disk full", err)
+
+    def test_interrupt_during_button_delay_preserves_binding(self):
+        self.dev.sleep = mock.Mock(side_effect=KeyboardInterrupt)
+        self.assertEqual(self.run_cli("bind", "1", "key:a")[0], 130)
+        self.assertEqual(rc.load_state()[1]["buttons"], {1: "key:a"})
 
     def test_bind_other_profile_doesnt_touch_game_mode(self):
         self.run_cli("bind", "-p", "3", "5", "key:f12")
