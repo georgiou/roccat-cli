@@ -229,6 +229,17 @@ class NythCliTests(Base):
         self.assertIn("No changes.", out)
         self.assertEqual([w for w in self.fake.writes[before:] if w[0] != rc.R_CONTROL], [])
 
+    def test_dump_preserves_unknown_lighting_codes_but_cannot_set_new_ones(self):
+        raw = bytearray(self.fake.settings[0])
+        raw[20:22] = b"\xf0\xf1"
+        self.fake.settings[0] = rc.checksum_settings(raw)
+        path = self.path("effects.toml")
+        self.assertEqual(self.run_cli("dump", "-p", "1", "-o", path)[0], 0)
+        self.assertIn("No changes.", self.run_cli("apply", path)[1])
+        bad = self.path("bad.toml", "[profiles.1.lights]\neffect = 242")
+        self.assertEqual(self.run_cli("apply", bad)[0], 1)
+        self.assertEqual(self.fake.data_writes(), [])
+
     def test_set_writes_only_settings(self):
         code, out, err = self.run_cli("set", "-p", "2", "--cpi", "400,800,1600", "--cpi-active", "2",
                                       "--polling", "500", "--color", "ff8800")
@@ -393,6 +404,60 @@ class NythSafetyTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("invalid status", err)
         self.assertIn("may be partly written; restore with: roccat nyth restore", err)
+
+    def test_invalid_nested_settings_abort_all_profiles(self):
+        cases = [
+            ("cpi.levles = [800]", "cpi.levles"),
+            ("sensitivity.z = 2", "sensitivity.z"),
+            ("lights.speeed = 3", "lights.speeed"),
+            ('lights.logo = { colour = "ff8800" }', "lights.logo.colour"),
+            ("lights.bottom.custm = true", "lights.bottom.custm"),
+            ("polling_rate = 500.0", "polling_rate"),
+            ("cpi.active = true", "cpi.active"),
+            ('cpi.enabled = [true, "false", false, false, false]', "cpi.enabled"),
+            ("cpi.enabled = [1, 0, 0, 0, 0]", "cpi.enabled"),
+            ("cpi.levels = [800, 1600.0]", "cpi.levels"),
+            ("sensitivity.advanced = 1", "sensitivity.advanced"),
+            ("sensitivity.x = false", "sensitivity.x"),
+            ("sensitivity.y = 2.0", "sensitivity.y"),
+            ('lights.enabled = "false"', "lights.enabled"),
+            ("lights.effect = 2", "lights.effect"),
+            ("lights.color_effect = 255", "lights.color_effect"),
+            ("lights.speed = true", "lights.speed"),
+            ("lights.logo = false", "lights.logo"),
+            ('lights.logo = ""', "lights.logo"),
+            ("lights.bottom = []", "lights.bottom"),
+            ("lights.logo.palette = true", "lights.logo.palette"),
+            ("lights.logo.rgb = 123456", "lights.logo.rgb"),
+            ('lights.bottom.custom = "false"', "lights.bottom.custom"),
+            ("side_panel.name = 12", "side_panel.name"),
+            ("side_panel.singles = true", "side_panel.singles"),
+            ("side_panel.doubles = 1.0", "side_panel.doubles"),
+            ('buttons = { side1 = "click", thumb1 = "menu" }', "side1"),
+        ]
+        for setting, field in cases:
+            with self.subTest(setting=setting):
+                path = self.path("bad.toml", f"[profiles.1]\npolling_rate = 250\n[profiles.2]\n{setting}\n")
+                code, out, err = self.run_cli("apply", path)
+                self.assertEqual(code, 1, err)
+                self.assertIn("bad.toml: profile 2:", err)
+                self.assertIn(field, err)
+                self.assertNotIn("Backup:", out)
+        self.assertEqual(self.fake.data_writes(), [])
+        self.assertFalse(os.path.exists(rc.state_dir("nyth")))
+
+    def test_macro_fields_require_their_declared_types(self):
+        for field, value in [("loop", "true"), ("loop", "1.0"), ("set", "false"), ("name", "123"),
+                             ("name", r'"a\u0000b"'), ("steps", '["tap a", 2]')]:
+            with self.subTest(field=field, value=value):
+                cfg = '[profiles.1]\nbuttons.side1 = "macro"\n[profiles.1.macros.side1]\n'
+                if field != "steps":
+                    cfg += 'steps = ["tap a"]\n'
+                code, _, err = self.run_cli("apply", self.path("bad.toml", cfg + f"{field} = {value}"), "-n")
+                self.assertEqual(code, 1)
+                self.assertIn("profile 1: macro side1:", err)
+                self.assertIn(field, err)
+        self.assertEqual(self.fake.data_writes(), [])
 
     def test_restore_checks_all_macro_bindings_before_writing(self):
         self.run_cli("set", "-p", "1", "--polling", "250", "--no-backup")
@@ -629,6 +694,18 @@ disabled_keys = []
         self.assertEqual(code, 1)
         self.assertIn("1-5", err)
         self.assertEqual(self.fake.writes, [])
+
+    def test_bad_arvo_toml_cannot_write_an_earlier_profile(self):
+        for setting in ('game_mode = "false"', 'name = 2', 'buttons.01 = "key:b"', 'buttons."²" = "key:b"',
+                        'buttons.1 = "key:ctrl++b"', 'buttons.1 = []', 'disabled_keys = ["tab", false]'):
+            with self.subTest(setting=setting):
+                cfg = '[profiles.1]\nbuttons.1 = "key:a"\n[profiles.2]\n' + setting
+                code, _, err = self.run_cli("apply", self.path("bad.toml", cfg), "--force")
+                self.assertEqual(code, 1)
+                self.assertIn("bad.toml: profile 2:", err)
+        rc.Arvo.open.assert_not_called()
+        self.assertEqual(self.fake.writes, [])
+        self.assertFalse(os.path.exists(rc.arvo_state_path()))
 
     def test_sync_and_reapply(self):
         self.run_cli("bind", "1", "key:a", "2", "key:b")
@@ -902,6 +979,19 @@ class SharedTests(unittest.TestCase):
                                 self.assertIn(opt, page, f"{tool} {cmd} {opt} not documented")
         for name in ("roccat.1", "roccat-profiles.5"):
             self.assertIn(f'"roccat-cli {rc.VERSION}"', (root / "man" / name).read_text())
+
+    def test_toml_header_and_profile_numbers_are_strict(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root, "input.toml")
+            for bad in ("extra = true", "format = 2", "format = true", "format = 1.0", 'format = "1"',
+                        "[profiles.01]", '[profiles."²"]', "[profiles.6]", "[other]"):
+                with self.subTest(bad=bad):
+                    path.write_text(bad + "\n[profiles.1]\n")
+                    with self.assertRaisesRegex(rc.RoccatError, "input.toml"):
+                        rc.load_toml(str(path))
+            path.write_bytes(b"[profiles.1]\n# \xff")
+            with self.assertRaisesRegex(rc.RoccatError, "input.toml"):
+                rc.load_toml(str(path))
 
     def test_toml_dump_round_trips(self):
         data = {"format": 1, "profiles": {"1": {"a": [True, False], "t": {"x": "q\"", "n": 3},

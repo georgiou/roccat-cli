@@ -50,6 +50,14 @@ def table(v, what: str) -> dict:
     return v
 
 
+def config_table(value, name: str, *keys: str) -> dict:
+    """Validate a settings table, reporting the full path of any unknown key."""
+    data = table(value, name)
+    for k in data:
+        need(k in keys, f"unknown key '{name}.{k}'")
+    return data
+
+
 def ints(text: str, what: str) -> list[int]:
     try:
         return [int(x) for x in text.split(",")]
@@ -68,13 +76,15 @@ def checked(fn, where: str, *args):
 
 
 def saved_profiles(data: dict) -> dict[int, dict]:
-    """Validate the profile map shared by Nyth backups and Arvo state files."""
+    """Validate the profile map shared by TOML, Nyth backups and Arvo state files."""
     version = data.get("format", 1)
-    need(type(version) is int and version == 1, "unsupported file format")
+    need(type(version) is int and version == 1, "unsupported file format (expected integer 1)")
     profiles = data.get("profiles")
     need(isinstance(profiles, dict) and profiles, "missing profiles")
-    need(profiles.keys() <= {str(n) for n in PROFILES}, "profile numbers must be 1-5")
-    return {int(n): table(p, f"profile {n}") for n, p in profiles.items()}
+    numbers = {str(n): n for n in PROFILES}
+    for key in profiles:
+        need(key in numbers, f"profile '{key}' must be 1-5")
+    return {numbers[n]: table(p, f"profile {n}") for n, p in profiles.items()}
 
 
 def write_json(path: str, data: dict) -> None:
@@ -145,8 +155,8 @@ def key_name(code: int) -> str:
 
 def split_shortcut(action: str, allowed: list[str], keyfn) -> tuple[set[str], int]:
     """'key:ctrl+shift+t' -> ({'ctrl', 'shift'}, usage id of t)."""
-    parts = [p for p in action.strip().lower()[4:].split("+") if p]
-    need(parts, f"empty shortcut '{action}'")
+    parts = action.strip().lower()[4:].split("+")
+    need(all(parts), f"empty shortcut component in '{action}'")
     mods = {MOD_ALIASES.get(p, p) for p in parts[:-1]}
     for m in mods:
         need(m in allowed, f"unknown modifier '{m}' in '{action}' (use {', '.join(allowed)})")
@@ -369,13 +379,11 @@ def load_toml(path: str) -> dict[int, dict]:
     try:
         with open(path, "rb") as f:
             cfg = tomllib.load(f)
-    except (tomllib.TOMLDecodeError, OSError) as e:
+    except (ValueError, OSError, RecursionError) as e:  # includes TOML syntax and UTF-8 errors
         raise RoccatError(f"{path}: {getattr(e, 'strerror', None) or e}")
-    need(isinstance(cfg.get("profiles"), dict), f"{path}: no [profiles.N] tables found")
-    for k, v in cfg["profiles"].items():
-        need(k.isdigit() and int(k) in PROFILES, f"{path}: profile '{k}' must be 1-5")
-        table(v, f"{path}: [profiles.{k}]")
-    return {int(k): v for k, v in cfg["profiles"].items()}
+    for key in cfg:
+        need(key in ("format", "profiles"), f"{path}: unknown top-level key '{key}'")
+    return checked(saved_profiles, f"{path}: ", cfg)
 
 
 def parse_profiles(s: str | None, default=None) -> list[int]:
@@ -678,25 +686,22 @@ class NythProfile:
             need(k == "polling_rate" or isinstance(cfg[k], dict), f"{k} must be a table")
         new = copy.deepcopy(self)
         new.settings = encode_settings(new.settings, cfg)
-        sp = cfg.get("side_panel", {})
+        sp = config_table(cfg.get("side_panel", {}), "side_panel", "name", "singles", "doubles")
         b = bytearray(new.button_set)
-        for k, v in sp.items():
-            need(k in ("name", "singles", "doubles"), f"unknown side_panel key '{k}'")
         if "name" in sp:
-            put_cstr(b, 3, 24, sp["name"], "side panel name")
+            put_cstr(b, 3, 24, sp["name"], "side_panel.name")
         for key, off, size in (("singles", 27, 2), ("doubles", 29, 1)):
             if key in sp:
-                need(isinstance(sp[key], int) and 0 <= sp[key] < 1 << 8 * size,
+                need(type(sp[key]) is int and 0 <= sp[key] < 1 << 8 * size,
                      f"side_panel.{key} must be 0-{(1 << 8 * size) - 1}")
                 b[off:off + size] = sp[key].to_bytes(size, "little")
         new.button_set = bytes(b)
         b = bytearray(new.buttons)
-        for name, action in cfg.get("buttons", {}).items():
-            i = button_index(name)
+        for i, action in nyth_bindings(cfg.get("buttons", {}), "buttons").items():
             b[3 + 3 * i:6 + 3 * i] = bytes(nyth_parse_action(action))
         new.buttons = bytes(b)
-        for name, mcfg in cfg.get("macros", {}).items():
-            i = button_index(name)
+        for i, mcfg in nyth_bindings(cfg.get("macros", {}), "macros").items():
+            name = BUTTON_NAMES[i]
             new.macros[i] = checked(encode_macro, f"macro {name}: ", table(mcfg, f"macros.{name}"), new.macros.get(i))
             need(new.button(i)[0] == TYPE_MACRO,
                  f"macro defined for {name}, but {name} is bound to '{nyth_action_str(*new.button(i))}'; "
@@ -712,7 +717,9 @@ def cstr(b: bytes) -> str:
 
 
 def put_cstr(buf: bytearray, offset: int, length: int, s: str, what: str) -> None:
-    data = str(s).encode("utf-8")
+    need(isinstance(s, str), f"{what} must be a string")
+    need("\0" not in s, f"{what} cannot contain a NUL character")
+    data = s.encode("utf-8")
     need(len(data) < length, f"{what} '{s}' is too long (max {length - 1} bytes)")
     buf[offset:offset + length] = data.ljust(length, b"\0")
 
@@ -721,6 +728,16 @@ def button_index(name: str) -> int:
     n = re.sub(r"^(shift-)?(?:side-|thumb)(\d+)$", r"\1side\2", name.strip().lower().replace("_", "-"))
     need(n in BUTTON_NAMES, f"unknown button '{name}' (see 'roccat nyth buttons')")
     return BUTTON_NAMES.index(n)
+
+
+def nyth_bindings(bindings: dict, section: str) -> dict:
+    """Resolve aliases without letting two keys silently overwrite the same button."""
+    indexed = {}
+    for name, value in bindings.items():
+        i = button_index(name)
+        need(i not in indexed, f"duplicate binding for {section}.{BUTTON_NAMES[i]}")
+        indexed[i] = value
+    return indexed
 
 
 def nyth_action_str(t: int, m: int, k: int) -> str:
@@ -743,73 +760,80 @@ def nyth_parse_action(s: str) -> tuple[int, int, int]:
     return TYPE_CODE[a], 0, 0
 
 
-def _enum(table: dict[int, str], value, what: str) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
+def _enum(table: dict[int, str], value, what: str, current: int) -> int:
+    # A dump can contain an unknown firmware value. Preserve it, but never program a new raw value.
+    if type(value) is int and value == current and current not in table:
+        return current
     rev = {v: k for k, v in table.items()}
-    need(str(value).lower() in rev, f"{what} must be one of {', '.join(rev)}")
-    return rev[str(value).lower()]
+    need(isinstance(value, str) and value.lower() in rev, f"{what} must be one of {', '.join(rev)}")
+    return rev[value.lower()]
 
 
 def encode_settings(raw: bytes, cfg: dict) -> bytes:
     b = bytearray(raw)
     if "polling_rate" in cfg:
         rev = {v: k for k, v in POLLING.items()}
-        need(cfg["polling_rate"] in rev, "polling_rate must be 125, 250, 500 or 1000")
+        need(type(cfg["polling_rate"]) is int and cfg["polling_rate"] in rev,
+             "polling_rate must be an integer (125, 250, 500 or 1000)")
         b[18] = rev[cfg["polling_rate"]]
     if "cpi" in cfg:
-        c = cfg["cpi"]
+        c = config_table(cfg["cpi"], "cpi", "levels", "enabled", "active")
         if "levels" in c:
             levels = c["levels"]
             need(isinstance(levels, list) and 1 <= len(levels) <= 5, "cpi.levels needs 1 to 5 values")
             for i, v in enumerate(levels):
-                need(isinstance(v, int) and 200 <= v <= 12000 and v % 10 == 0,
-                     f"CPI {v} invalid: must be 200-12000 in steps of 10")
+                need(type(v) is int and 200 <= v <= 12000 and v % 10 == 0,
+                     f"cpi.levels[{i}] must be an integer from 200 to 12000 in steps of 10")
                 b[7 + 2 * i:9 + 2 * i] = v.to_bytes(2, "little")
             if "enabled" not in c:  # fewer levels given: disable the rest
                 b[6] = (1 << len(levels)) - 1
                 b[17] = b[17] if b[17] < len(levels) else 0
         if "enabled" in c:
-            need(isinstance(c["enabled"], list) and len(c["enabled"]) == 5, "cpi.enabled needs 5 booleans")
+            need(isinstance(c["enabled"], list) and len(c["enabled"]) == 5
+                 and all(isinstance(e, bool) for e in c["enabled"]), "cpi.enabled needs 5 booleans")
             b[6] = sum(1 << i for i, e in enumerate(c["enabled"]) if e)
         if "active" in c:
-            need(c["active"] in range(1, 6), "cpi.active must be 1-5")
+            need(type(c["active"]) is int and c["active"] in range(1, 6), "cpi.active must be 1-5")
             b[17] = c["active"] - 1
         need(b[6] & 0x1F, "at least one CPI level must be enabled")
         need(b[6] >> b[17] & 1, f"active CPI level {b[17] + 1} is not enabled")
-    s = cfg.get("sensitivity", {})
+    s = config_table(cfg.get("sensitivity", {}), "sensitivity", "advanced", "x", "y")
     if "advanced" in s:
-        b[3] = int(bool(s["advanced"]))
+        need(isinstance(s["advanced"], bool), "sensitivity.advanced must be true or false")
+        b[3] = int(s["advanced"])
     for axis, off in (("x", 4), ("y", 5)):
         if axis in s:
-            need(s[axis] in range(-5, 6), f"sensitivity.{axis} must be -5..5")
+            need(type(s[axis]) is int and s[axis] in range(-5, 6), f"sensitivity.{axis} must be -5..5")
             b[off] = s[axis] + 6
-    lc = cfg.get("lights", {})
+    lc = config_table(cfg.get("lights", {}), "lights", "enabled", "color_effect", "effect", "speed", *LIGHTS)
     if "enabled" in lc:
+        need(isinstance(lc["enabled"], bool), "lights.enabled must be true or false")
         b[19] = b[19] & ~LIGHTS_ON | (LIGHTS_ON if lc["enabled"] else 0)
     if "color_effect" in lc:
-        b[20] = _enum(COLOR_EFFECTS, lc["color_effect"], "lights.color_effect")
+        b[20] = _enum(COLOR_EFFECTS, lc["color_effect"], "lights.color_effect", b[20])
     if "effect" in lc:
-        b[21] = _enum(LIGHT_EFFECTS, lc["effect"], "lights.effect")
+        b[21] = _enum(LIGHT_EFFECTS, lc["effect"], "lights.effect", b[21])
     if "speed" in lc:
-        need(lc["speed"] in (1, 2, 3), "lights.speed must be 1-3")
+        need(type(lc["speed"]) is int and lc["speed"] in (1, 2, 3), "lights.speed must be 1-3")
         b[22] = lc["speed"]
     for i, (zone, bit) in enumerate(LIGHTS.items()):
-        z = lc.get(zone)
+        z = lc.get(zone, {})
+        if isinstance(z, str):
+            z = {"rgb": z}
+        config_table(z, f"lights.{zone}", "rgb", "palette", "custom")
         if not z:
             continue
         o = 23 + 4 * i
-        if isinstance(z, str):
-            z = {"rgb": z}
-        table(z, f"lights.{zone}")
         custom = z.get("custom", "rgb" in z)  # an RGB colour implies custom; a palette entry doesn't
+        need(isinstance(custom, bool), f"lights.{zone}.custom must be true or false")
         if "palette" in z:
-            need(z["palette"] in range(256), f"lights.{zone}.palette must be 0-255")
+            need(type(z["palette"]) is int and z["palette"] in range(256), f"lights.{zone}.palette must be 0-255")
             b[o] = z["palette"]
         if "rgb" in z:
-            rgb = str(z["rgb"]).lower().lstrip("#")
-            need(re.fullmatch(r"[0-9a-f]{6}", rgb), f"colour '{z['rgb']}' must be RRGGBB hex")
-            b[o + 1:o + 4] = bytes.fromhex(rgb)
+            rgb = z["rgb"]
+            need(isinstance(rgb, str) and re.fullmatch(r"#?[0-9a-fA-F]{6}", rgb),
+                 f"lights.{zone}.rgb must be an RRGGBB hex string")
+            b[o + 1:o + 4] = bytes.fromhex(rgb.removeprefix("#"))
         b[19] = b[19] | 1 << bit if custom else b[19] & ~(1 << bit)
     return bytes(b)
 
@@ -831,7 +855,8 @@ def macro_strokes(steps: list[str]) -> list[tuple[int, int, int]]:
     'wait MS' (adds to the previous keystroke's delay)."""
     out: list[tuple[int, int, int]] = []
     for step in steps:
-        parts = str(step).split()
+        need(isinstance(step, str), "steps must be a list of strings")
+        parts = step.split()
         verb = parts[0].lower() if parts else ""
         try:
             ms = int(parts[-1].lower().removesuffix("ms")) if len(parts) == 3 or verb == "wait" else None
@@ -868,10 +893,10 @@ def encode_macro(cfg: dict, base: bytes | None = None) -> bytes:
     if "name" in cfg:
         put_cstr(b, 43, 32, cfg["name"], "macro name")
     if "loop" in cfg:
-        need(cfg["loop"] in range(1, 256), "macro loop must be 1-255")
+        need(type(cfg["loop"]) is int and cfg["loop"] in range(1, 256), "macro loop must be 1-255")
         b[2] = cfg["loop"]
     if "steps" in cfg:
-        strokes = macro_strokes(list(cfg["steps"]))
+        strokes = macro_strokes(cfg["steps"])
         b[75:] = len(strokes).to_bytes(2, "little") + b"".join(
             bytes([k, a]) + p.to_bytes(2, "little") for k, a, p in strokes).ljust(MACRO_SIZE - 77, b"\0")
     return bytes(b)
@@ -974,7 +999,7 @@ def nyth_dump(args) -> int:
 def nyth_apply(args) -> int:
     cfg = load_toml(args.file)
     targets = from_file(args, cfg)
-    return nyth_plan(args, Nyth.open(args), lambda n, cur: cur.apply(cfg[n], f"profile {n}: "), targets)
+    return nyth_plan(args, Nyth.open(args), lambda n, cur: cur.apply(cfg[n], f"{args.file}: profile {n}: "), targets)
 
 
 def nyth_set(args) -> int:
@@ -1166,7 +1191,7 @@ def arvo_parse_action(action) -> list[tuple[int, int]]:
     if a.lower() in ("disabled", "off", "none"):
         return []
     if a.lower().startswith("seq:"):
-        return arvo_steps([s for s in a[4:].split(",") if s.strip()])
+        return arvo_steps(a[4:].split(","))
     need(a.lower().startswith("key:"),
          f"unknown action '{action}' (use disabled, key:..., or a list of steps)")
     mods, key = split_shortcut(a, list(ARVO_MODS), arvo_key)
@@ -1175,6 +1200,7 @@ def arvo_parse_action(action) -> list[tuple[int, int]]:
 
 
 def arvo_steps(steps: list[str]) -> list[tuple[int, int]]:
+    need(steps, "empty sequence (use 'disabled' to clear a button)")
     out, held = [], []
     for step in steps:
         parts = step.split() if isinstance(step, str) else []
@@ -1276,7 +1302,7 @@ def arvo_merge(prof: dict, cfg: dict, where: str = "") -> dict:
         need(k in ("name", "game_mode", "disabled_keys", "buttons"), f"{where}unknown key '{k}'")
         if k == "buttons":
             for b, action in table(v, f"{where}buttons").items():
-                need(str(b).isdigit() and 1 <= int(b) <= 5, f"{where}button '{b}' must be 1-5")
+                need(str(b) in ("1", "2", "3", "4", "5"), f"{where}button '{b}' must be 1-5")
                 try:
                     new["buttons"][int(b)] = arvo_action_str(arvo_parse_action(action))
                 except RoccatError as e:
@@ -1287,7 +1313,7 @@ def arvo_merge(prof: dict, cfg: dict, where: str = "") -> dict:
         elif k == "disabled_keys":
             need(isinstance(v, list) and all(isinstance(x, str) for x in v),
                  f"{where}disabled_keys must be a list of key names")
-            new[k] = keys_from_mask(mask_from_keys(v))
+            new[k] = keys_from_mask(checked(mask_from_keys, f"{where}disabled_keys: ", v))
         else:
             need(isinstance(v, str), f"{where}name must be a string")
             new[k] = v
@@ -1343,14 +1369,12 @@ def arvo_plan(args, dev: Arvo, state: dict[int, dict], new_state: dict[int, dict
     return 0
 
 
-def arvo_change(args, cfg: dict, targets: list[int] | None = None, force: bool = False) -> int:
-    """Merge cfg (one [profiles.N] table, or {n: table} when targets is given) and write."""
+def arvo_change(args, cfg: dict) -> int:
+    """Apply the same bind or set options to each selected profile."""
     state, dev = load_state(), Arvo.open(args)
-    if targets is None:
-        targets = parse_profiles(args.profile, default=[dev.active_profile()])
-        cfg = {n: cfg for n in targets}
-    new = {**state, **{n: arvo_merge(state[n], cfg[n], f"profile {n}: ") for n in targets}}
-    return arvo_plan(args, dev, state, new, targets, force)
+    targets = parse_profiles(args.profile, default=[dev.active_profile()])
+    new = {n: arvo_merge(state[n], cfg, f"profile {n}: ") for n in targets}
+    return arvo_plan(args, dev, state, new, targets)
 
 
 # --- Arvo commands ---------------------------------------------------------
@@ -1411,7 +1435,10 @@ def arvo_dump(args) -> int:
 
 def arvo_apply(args) -> int:
     cfg = load_toml(args.file)
-    return arvo_change(args, cfg, from_file(args, cfg), args.force)
+    targets = from_file(args, cfg)
+    state = load_state()
+    new = {n: arvo_merge(state[n], cfg[n], f"{args.file}: profile {n}: ") for n in targets}
+    return arvo_plan(args, Arvo.open(args), state, new, targets, args.force)
 
 
 def arvo_bind(args) -> int:

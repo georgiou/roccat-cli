@@ -26,9 +26,11 @@ The top\-level key
 .B format = 1
 is written by
 .B dump
-and is optional.
-Unknown keys are an error, and nothing is written to the device when a file has
-one.
+and is optional. If present, it must be the integer 1.
+Unknown keys, including keys in nested tables, and incorrect types are errors.
+Use TOML booleans (true or false) without quotes. Integer fields do not accept
+booleans or floating\-point values.
+All selected profiles are checked before any settings are written.
 .SH NYTH PROFILES
 .TP
 .BR polling_rate " = " \fIHZ
@@ -66,10 +68,12 @@ is used for both axes.
 Lighting on or off.
 .TP
 .BR effect " = " \fINAME
-"fully\-lighted", "blinking", "breathing" or "heartbeat".
+"off", "fully\-lighted", "blinking", "breathing" or "heartbeat".
 .TP
 .BR color_effect " = " \fINAME
 "off", "simultaneously", "up" or "down".
+For either effect, an unrecognised numeric code from a dump is accepted only
+if it matches the current value on the mouse.
 .TP
 .BR speed " = " \fIN
 1 to 3.
@@ -149,7 +153,7 @@ Keys
 to
 .B 5
 for macro keys M1 to M5.
-A value is "disabled", a shortcut such as "key:ctrl+shift+t", or a list of
+A value is "disabled", a shortcut such as "key:ctrl+shift+t", or a nonempty list of
 steps:
 .PP
 .EX

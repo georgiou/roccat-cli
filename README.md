@@ -97,6 +97,8 @@ roccat-nyth apply nyth.toml
 
 `apply` merges: only keys present in the file change. A small file like `examples/mmo.toml` can therefore touch just a few buttons on one profile. A full dump re-applied unchanged is a no-op.
 
+For both devices, `apply` checks all selected profiles before writing settings. Unknown keys and incorrect TOML types are errors. For example, use `enabled = false`, not `enabled = "false"`, and `speed = 1`, not `speed = true` or `speed = 1.0`. Use `-n` to check a file without applying changes.
+
 Macros live under `[profiles.N.macros.BUTTON]`. The button must also be bound to `"macro"`. Steps are:
 
 | step | meaning |
