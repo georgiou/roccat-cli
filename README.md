@@ -17,6 +17,15 @@ Run it as `roccat nyth …` and `roccat arvo …`, or through the `roccat-nyth` 
 
 ### Fedora (RPM)
 
+Install from the [roccat-cli COPR repository](https://copr.fedorainfracloud.org/coprs/georgiou/roccat-cli/):
+
+```sh
+sudo dnf copr enable georgiou/roccat-cli
+sudo dnf install roccat-cli
+```
+
+Or build the RPM locally:
+
 ```sh
 sudo dnf install make rpm-build python3-devel systemd-rpm-macros
 make rpm

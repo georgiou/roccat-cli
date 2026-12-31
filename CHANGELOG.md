@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.1.2
+
+- Both devices: verify the opened hidraw device and USB interface before sending
+  reports. Reject incomplete transfers and malformed replies.
+- `apply` now rejects unknown TOML settings and incorrect types before writing.
+  Duplicate bindings, empty profile selections and reversed ranges are errors.
+- Nyth: validate backups before restoring them. Automatically named backups no
+  longer overwrite earlier backups made in the same second.
+- Nyth: failed macro verification identifies the button. Recovery commands
+  preserve the device selected with `-d`.
+- Arvo: keep separate state for each keyboard. If a write fails partway through,
+  record the changes that succeeded and report which operation failed.
+- Packaging: configure Packit to build GitHub releases in Fedora COPR and expand
+  the credits for Stefan Achatz's work on `roccat-tools`.
+
 ## 2.1.1
 
 - Man pages: `roccat(1)`, full references `roccat-nyth(1)` and `roccat-arvo(1)`, and

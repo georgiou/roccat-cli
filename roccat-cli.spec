@@ -1,5 +1,5 @@
 Name:           roccat-cli
-Version:        2.1.1
+Version:        2.1.2
 Release:        1%{?dist}
 Summary:        Command-line configuration for Roccat Nyth mice and Arvo keyboards
 
@@ -68,6 +68,12 @@ fi
 
 
 %changelog
+* Thu Dec 31 2026 Kostas Georgiou <k.georgiou@gmail.com> - 2.1.2-1
+- Verify hidraw devices and transfers and reject invalid profile settings
+- Validate Nyth backups and report macro verification failures
+- Isolate Arvo state per keyboard and preserve successful partial writes
+- Configure Packit for COPR releases and credit roccat-tools
+
 * Sat Nov 14 2026 Kostas <k.georgiou@gmail.com> - 2.1.1-1
 - Full man pages: roccat(1), roccat-nyth(1), roccat-arvo(1), roccat-profiles(5)
 
